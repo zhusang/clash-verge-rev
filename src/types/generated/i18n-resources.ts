@@ -235,6 +235,11 @@ export interface TranslationResources {
         }
         quickFix: {
           button: string
+          failed: string
+          fallbackToSysproxy: string
+          interfaceSwitched: string
+          noNetwork: string
+          partialProfileFailed: string
           restartFailed: string
           success: string
           tooltipNoProfile: string

@@ -32,6 +32,11 @@
       "button": "Quick Fix",
       "tooltipNoProfile": "Please select a profile first",
       "success": "Fix completed",
+      "interfaceSwitched": "Fix completed, switched outbound interface to {{iface}}",
+      "fallbackToSysproxy": "Virtual NIC (TUN) mode anomaly detected; switched to System Proxy automatically",
+      "noNetwork": "No working network interface detected; please check Wi-Fi or Ethernet",
+      "partialProfileFailed": "Network and core restored, but failed to update profile",
+      "failed": "Quick fix failed",
       "updateFailed": "Failed to update profile",
       "restartFailed": "Failed to restart core"
     },

@@ -32,6 +32,11 @@
       "button": "一鍵修復",
       "tooltipNoProfile": "請先選擇訂閱",
       "success": "修復完成",
+      "interfaceSwitched": "修復完成，已自動切換出站網卡為 {{iface}}",
+      "fallbackToSysproxy": "偵測到虛擬網卡模式異常，已自動切換為系統代理模式",
+      "noNetwork": "未偵測到可用的實體網路連線，請檢查 Wi-Fi 或網路線",
+      "partialProfileFailed": "網路與核心已恢復，但訂閱更新失敗",
+      "failed": "修復失敗",
       "updateFailed": "訂閱更新失敗",
       "restartFailed": "核心重啟失敗"
     },

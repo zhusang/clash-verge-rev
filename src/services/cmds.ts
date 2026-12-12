@@ -330,6 +330,25 @@ export async function restartCore() {
   return invoke<void>('restart_core')
 }
 
+export type QuickFixStatus =
+  | 'ok'
+  | 'interface_switched'
+  | 'fallback_to_sysproxy'
+  | 'no_network'
+  | 'partial_profile_failed'
+
+export interface QuickFixResult {
+  status: QuickFixStatus
+  interface_name?: string | null
+  message?: string | null
+}
+
+export async function quickFix(profileUid?: string | null) {
+  return invoke<QuickFixResult>('quick_fix', {
+    profileUid: profileUid ?? null,
+  })
+}
+
 export async function restartApp() {
   return invoke<void>('restart_app')
 }

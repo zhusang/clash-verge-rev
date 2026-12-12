@@ -103,6 +103,7 @@ async fn perform_profile_update(
     opt: Option<&PrfOption>,
     option: Option<&PrfOption>,
     is_mannual_trigger: bool,
+    fail_on_fetch_error: bool,
 ) -> Result<bool> {
     logging!(info, Type::Config, "[订阅更新] 开始下载新的订阅内容");
     let mut merged_opt = PrfOption::merge(opt, option);
@@ -183,22 +184,27 @@ async fn perform_profile_update(
     if is_mannual_trigger {
         handle::Handle::notice_message("update_failed_even_with_clash", format!("{profile_name} - {last_err}"));
     }
+    if fail_on_fetch_error {
+        return Err(last_err);
+    }
     Ok(is_current)
 }
 
-pub async fn update_profile(
+async fn update_profile_inner(
     uid: &String,
     option: Option<&PrfOption>,
     auto_refresh: bool,
     ignore_auto_update: bool,
     is_mannual_trigger: bool,
+    fail_on_fetch_error: bool,
 ) -> Result<()> {
     logging!(info, Type::Config, "[订阅更新] 开始更新订阅 {}", uid);
     let url_opt = should_update_profile(uid, ignore_auto_update).await?;
 
     let should_refresh = match url_opt {
         Some((url, opt)) => {
-            perform_profile_update(uid, &url, opt.as_ref(), option, is_mannual_trigger).await? && auto_refresh
+            perform_profile_update(uid, &url, opt.as_ref(), option, is_mannual_trigger, fail_on_fetch_error).await?
+                && auto_refresh
         }
         None => auto_refresh,
     };
@@ -214,11 +220,29 @@ pub async fn update_profile(
                 logging!(error, Type::Config, "[订阅更新] 更新失败: {}", err);
                 handle::Handle::notice_message("update_failed", format!("{err}"));
                 logging!(error, Type::Config, "{err}");
+                if fail_on_fetch_error {
+                    return Err(err);
+                }
             }
         }
     }
 
     Ok(())
+}
+
+pub async fn update_profile(
+    uid: &String,
+    option: Option<&PrfOption>,
+    auto_refresh: bool,
+    ignore_auto_update: bool,
+    is_mannual_trigger: bool,
+) -> Result<()> {
+    update_profile_inner(uid, option, auto_refresh, ignore_auto_update, is_mannual_trigger, false).await
+}
+
+/// 严格模式更新订阅：拉取全部重试失败时直接返回错误（供一键修复使用，避免静默误报成功）
+pub async fn update_profile_strict(uid: &String, auto_refresh: bool) -> Result<()> {
+    update_profile_inner(uid, None, auto_refresh, true, false, true).await
 }
 
 /// 增强配置

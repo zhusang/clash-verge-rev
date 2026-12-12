@@ -32,6 +32,11 @@
       "button": "ワンクリック修復",
       "tooltipNoProfile": "先にサブスクリプションを選択してください",
       "success": "修復完了",
+      "interfaceSwitched": "Fix completed, switched outbound interface to {{iface}}",
+      "fallbackToSysproxy": "Virtual NIC (TUN) mode anomaly detected; switched to System Proxy automatically",
+      "noNetwork": "No working network interface detected; please check Wi-Fi or Ethernet",
+      "partialProfileFailed": "Network and core restored, but failed to update profile",
+      "failed": "Quick fix failed",
       "updateFailed": "サブスクリプションの更新に失敗しました",
       "restartFailed": "コアの再起動に失敗しました"
     },

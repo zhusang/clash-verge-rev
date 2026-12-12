@@ -42,8 +42,7 @@ import {
   enhanceProfiles,
   importProfile,
   patchProfilesConfig,
-  restartCore,
-  updateProfile,
+  quickFix,
 } from '@/services/cmds'
 import { showNotice } from '@/services/notice-service'
 
@@ -326,26 +325,38 @@ const HomePage = () => {
     return realProfiles.length === 0
   }, [profiles, welcomeDismissed])
 
-  // Quick-fix button state: prevent re-clicks while update + restart in flight
+  // Quick-fix button state: prevent re-clicks while diagnose + repair in flight
   const [quickFixLoading, setQuickFixLoading] = useState(false)
   const handleQuickFix = useCallback(async () => {
     const currentUid = profiles?.current
     if (!currentUid) return
     setQuickFixLoading(true)
     try {
-      try {
-        await updateProfile(currentUid)
-      } catch (err) {
-        showNotice.error('home.page.quickFix.updateFailed', err)
-        return
+      const result = await quickFix(currentUid)
+      switch (result.status) {
+        case 'ok':
+          showNotice.success('home.page.quickFix.success')
+          break
+        case 'interface_switched':
+          showNotice.success('home.page.quickFix.interfaceSwitched', {
+            iface: result.interface_name ?? '',
+          })
+          break
+        case 'fallback_to_sysproxy':
+          showNotice.info('home.page.quickFix.fallbackToSysproxy')
+          break
+        case 'no_network':
+          showNotice.error('home.page.quickFix.noNetwork')
+          break
+        case 'partial_profile_failed':
+          showNotice.error(
+            'home.page.quickFix.partialProfileFailed',
+            result.message ?? undefined,
+          )
+          break
       }
-      try {
-        await restartCore()
-      } catch (err) {
-        showNotice.error('home.page.quickFix.restartFailed', err)
-        return
-      }
-      showNotice.success('home.page.quickFix.success')
+    } catch (err) {
+      showNotice.error('home.page.quickFix.failed', err)
     } finally {
       setQuickFixLoading(false)
     }

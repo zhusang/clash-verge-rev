@@ -32,6 +32,11 @@
       "button": "一键修复",
       "tooltipNoProfile": "请先选择订阅",
       "success": "修复完成",
+      "interfaceSwitched": "修复完成，已自动切换出站网卡为 {{iface}}",
+      "fallbackToSysproxy": "检测到虚拟网卡模式异常，已自动切换为系统代理模式",
+      "noNetwork": "未检测到可用的物理网络连接，请检查 Wi-Fi 或网线",
+      "partialProfileFailed": "网络与内核已恢复，但订阅更新失败",
+      "failed": "修复失败",
       "updateFailed": "订阅更新失败",
       "restartFailed": "内核重启失败"
     },

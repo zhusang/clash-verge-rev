@@ -45,6 +45,10 @@ hardware_port=$(networksetup -listnetworkserviceorder | awk -v dev="$nic" '
     /\(Hardware Port:/{interface=$NF;sub(/\)/, "", interface); if (interface == dev) {print port; exit}}
 ')
 
+if [ -z "$hardware_port" ]; then
+    exit 0
+fi
+
 # 获取当前DNS设置
 original_dns=$(networksetup -getdnsservers "$hardware_port")
 
@@ -58,10 +62,11 @@ for ip in $original_dns; do
     fi
 done
 
-# 更新DNS设置
+# 更新DNS设置并记录修改过的硬件端口，防止切换网卡后无法恢复
 if [ "$is_valid_dns" = false ]; then
     echo "empty" >.original_dns.txt
 else
     echo "$original_dns" >.original_dns.txt
 fi
+echo "$hardware_port" >.original_dns_port.txt
 networksetup -setdnsservers "$hardware_port" "$1"

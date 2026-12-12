@@ -101,3 +101,9 @@ pub fn get_network_interfaces_info() -> CmdResult<Vec<NetworkInterface>> {
 pub fn is_port_in_use(port: u16) -> bool {
     TcpListener::bind(("127.0.0.1", port)).is_err()
 }
+
+/// 跨平台一键修复（诊断网络、清理 DNS、重选可用物理网卡、更新订阅、重启内核与 TUN 自动兜底降级）
+#[tauri::command]
+pub async fn quick_fix(profile_uid: Option<String>) -> CmdResult<crate::feat::QuickFixResult> {
+    crate::feat::quick_fix(profile_uid).await.stringify_err()
+}

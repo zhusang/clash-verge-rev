@@ -81,3 +81,63 @@ pub async fn restore_public_dns() {
         }
     }
 }
+
+/// 跨平台清理/刷新系统 DNS 状态与缓存（供一键修复使用）
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(clippy::unused_async))]
+pub async fn flush_system_dns() {
+    #[cfg(target_os = "macos")]
+    {
+        restore_public_dns().await;
+        match tokio::process::Command::new("dscacheutil")
+            .arg("-flushcache")
+            .status()
+            .await
+        {
+            Ok(status) if status.success() => {
+                logging!(info, Type::Network, "flushed macOS DNS cache successfully");
+            }
+            Ok(status) => {
+                logging!(
+                    warn,
+                    Type::Network,
+                    "dscacheutil -flushcache exited with: {:?}",
+                    status.code()
+                );
+            }
+            Err(err) => {
+                logging!(warn, Type::Network, "failed to flush macOS DNS cache: {err}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        match tokio::process::Command::new("ipconfig")
+            .arg("/flushdns")
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .await
+        {
+            Ok(status) if status.success() => {
+                logging!(info, Type::Network, "flushed Windows DNS cache successfully");
+            }
+            Ok(status) => {
+                logging!(
+                    warn,
+                    Type::Network,
+                    "ipconfig /flushdns exited with: {:?}",
+                    status.code()
+                );
+            }
+            Err(err) => {
+                logging!(warn, Type::Network, "failed to flush Windows DNS cache: {err}");
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        logging!(debug, Type::Network, "flush_system_dns noop on this platform");
+    }
+}

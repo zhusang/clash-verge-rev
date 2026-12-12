@@ -1108,7 +1108,7 @@ checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 
 [[package]]
 name = "clash-verge"
-version = "3.4.1"
+version = "3.4.2"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -1158,6 +1158,7 @@ dependencies = [
  "serde_yaml_ng",
  "sha2 0.10.9",
  "smartstring",
+ "socket2 0.6.3",
  "sysproxy",
  "tauri",
  "tauri-build",
