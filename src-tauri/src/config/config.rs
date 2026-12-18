@@ -20,8 +20,12 @@ use serde_yaml_ng::{Mapping, Value};
 use smartstring::alias::String;
 use std::{collections::HashSet, path::PathBuf};
 use tauri_plugin_clash_verge_sysinfo::is_current_app_handle_admin;
-use tokio::sync::OnceCell;
+use tokio::sync::{Mutex, OnceCell};
 use tokio::time::sleep;
+
+// A network permission dialog may stay open while a profile refresh or exit arrives.
+// Keep the shared configuration drafts private to the operation until it finishes.
+pub(crate) static CONFIG_UPDATE_LOCK: Mutex<()> = Mutex::const_new(());
 
 pub struct Config {
     clash_config: Draft<IClashTemp>,
@@ -63,6 +67,7 @@ impl Config {
 
     /// 初始化订阅
     pub async fn init_config() -> Result<()> {
+        let _settings = CONFIG_UPDATE_LOCK.lock().await;
         Self::ensure_default_profile_items().await?;
 
         let verge = Self::verge().await.latest_arc();
@@ -71,6 +76,34 @@ impl Config {
         Self::reconcile_proxy_modes_on_startup(&verge).await;
 
         let validation_result = Self::generate_and_validate().await?;
+
+        #[cfg(target_os = "macos")]
+        if let Err(err) = crate::utils::resolve::dns::sync_runtime(false).await {
+            use tauri_plugin_dialog::{DialogExt as _, MessageDialogKind};
+            let draft = Self::verge().await;
+            let tun = draft.latest_arc().enable_tun_mode.unwrap_or(false);
+            let message = if tun {
+                // Initialization precedes the webview. Do not start with a stale TUN file
+                // or rely on a frontend notification that cannot be received yet.
+                draft.edit_draft(|d| d.enable_tun_mode = Some(false));
+                draft.apply();
+                logging_error!(Type::Config, draft.data_arc().save_file().await);
+                Self::generate_and_validate().await?;
+                format!("未能启用虚拟网卡，已关闭 TUN。{err:#}")
+            } else {
+                format!("启动时恢复系统 DNS 失败。{err:#}")
+            };
+            logging!(error, Type::Network, "{message}");
+            Handle::app_handle()
+                .dialog()
+                .message(message)
+                .title("DinoVPN")
+                .kind(MessageDialogKind::Error)
+                .show(|_| {});
+        }
+
+        // Rollbacks after a failed first mode switch need the validated startup snapshot.
+        Self::runtime().await.apply();
 
         if let Some((msg_type, msg_content)) = validation_result {
             sleep(timing::STARTUP_ERROR_DELAY).await;

@@ -85,12 +85,6 @@ pub async fn resolve_reset_async() -> Result<(), anyhow::Error> {
     sysopt::Sysopt::global().reset_sysproxy().await?;
     CoreManager::global().stop_core().await?;
 
-    #[cfg(target_os = "macos")]
-    {
-        use dns::restore_public_dns;
-        restore_public_dns().await;
-    }
-
     Ok(())
 }
 
@@ -169,7 +163,10 @@ pub(super) async fn init_traffic_usage() {
 }
 
 pub(super) async fn init_system_proxy() {
-    logging_error!(Type::Setup, sysopt::Sysopt::global().update_sysproxy().await);
+    if let Err(err) = sysopt::Sysopt::global().update_sysproxy().await {
+        logging!(error, Type::Setup, "初始化系统代理失败: {err:#}");
+        Handle::notice_message("set_config::error", format!("初始化系统代理失败：{err:#}"));
+    }
 }
 
 pub(super) async fn init_system_proxy_guard() {

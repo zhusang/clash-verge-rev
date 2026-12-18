@@ -6,6 +6,8 @@ pub mod help;
 pub mod init;
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod macos_network;
 pub mod network;
 pub mod notification;
 pub mod relocate;

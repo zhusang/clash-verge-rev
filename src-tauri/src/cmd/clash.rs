@@ -3,7 +3,7 @@ use crate::feat;
 use crate::utils::dirs;
 use crate::{
     cmd::StringifyErr as _,
-    config::{ClashInfo, Config},
+    config::{CONFIG_UPDATE_LOCK, ClashInfo, Config},
     constants,
     core::{CoreManager, handle, validate::CoreConfigValidator},
 };
@@ -148,6 +148,7 @@ pub async fn save_dns_config(dns_config: Mapping) -> CmdResult {
 /// 应用或撤销DNS配置
 #[tauri::command]
 pub async fn apply_dns_config(apply: bool) -> CmdResult {
+    let _settings = CONFIG_UPDATE_LOCK.lock().await;
     if apply {
         // 读取DNS配置文件
         let dns_path = dirs::app_home_dir().stringify_err()?.join(constants::files::DNS_CONFIG);
@@ -162,51 +163,18 @@ pub async fn apply_dns_config(apply: bool) -> CmdResult {
         })?;
 
         // 解析DNS配置
-        let patch_config = serde_yaml_ng::from_str::<serde_yaml_ng::Mapping>(&dns_yaml).stringify_err_log(|e| {
+        serde_yaml_ng::from_str::<Mapping>(&dns_yaml).stringify_err_log(|e| {
             logging!(error, Type::Config, "Failed to parse DNS config: {e}");
         })?;
-
-        logging!(info, Type::Config, "Applying DNS config from file");
-
-        // 创建包含DNS配置的patch
-        let mut patch = serde_yaml_ng::Mapping::new();
-        patch.insert("dns".into(), patch_config.into());
-
-        // 应用DNS配置到运行时配置
-        Config::runtime().await.edit_draft(|d| {
-            d.patch_config(&patch);
-        });
-
-        // 重新生成配置
-        Config::generate().await.stringify_err_log(|err| {
-            let err = format!("Failed to regenerate config with DNS: {err}");
-            logging!(error, Type::Config, "{err}");
-        })?;
-
-        // 应用新配置
-        CoreManager::global().update_config().await.stringify_err_log(|err| {
-            let err = format!("Failed to apply config with DNS: {err}");
-            logging!(error, Type::Config, "{err}");
-        })?;
-
-        logging!(info, Type::Config, "DNS config successfully applied");
-    } else {
-        // 当关闭DNS设置时，重新生成配置（不加载DNS配置文件）
-        logging!(info, Type::Config, "DNS settings disabled, regenerating config");
-
-        Config::generate().await.stringify_err_log(|err| {
-            let err = format!("Failed to regenerate config: {err}");
-            logging!(error, Type::Config, "{err}");
-        })?;
-
-        CoreManager::global().update_config().await.stringify_err_log(|err| {
-            let err = format!("Failed to apply regenerated config: {err}");
-            logging!(error, Type::Config, "{err}");
-        })?;
-
-        logging!(info, Type::Config, "Config regenerated successfully");
     }
 
+    // enhance::apply_dns_settings merges the selected DNS file into the final TUN configuration.
+    CoreManager::global()
+        .update_settings(Default::default())
+        .await
+        .stringify_err_log(|err| {
+            logging!(error, Type::Config, "Failed to apply DNS settings: {err:#}");
+        })?;
     handle::Handle::refresh_clash();
     Ok(())
 }

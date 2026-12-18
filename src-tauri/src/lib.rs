@@ -407,8 +407,8 @@ pub fn run() {
             if !handle::Handle::global().is_exit_ready() {
                 // 事件循环已退出时仅作兜底清理，不能再次发送退出事件。
                 AsyncHandler::block_on(async {
-                    if !feat::clean_async().await {
-                        logging!(error, Type::System, "退出事件中的兜底网络清理失败");
+                    if let Err(err) = feat::clean_async().await {
+                        logging!(error, Type::System, "退出事件中的兜底网络清理失败: {err:#}");
                     }
                 });
             }

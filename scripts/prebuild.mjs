@@ -144,20 +144,6 @@ async function saveHashCache(cache) {
     log_debug('Failed to save hash cache:', err.message)
   }
 }
-async function hasFileChanged(filePath, targetPath) {
-  if (FORCE) return true
-  if (!fs.existsSync(targetPath)) return true
-  const hashCache = await loadHashCache()
-  const sourceHash = await calculateFileHash(filePath)
-  const targetHash = await calculateFileHash(targetPath)
-  if (!sourceHash || !targetHash) return true
-  const cacheKey = targetPath
-  const cachedHash = hashCache[cacheKey]
-  if (cachedHash === sourceHash && sourceHash === targetHash) {
-    return false
-  }
-  return true
-}
 async function updateHashCache(targetPath) {
   const hashCache = await loadHashCache()
   const hash = await calculateFileHash(targetPath)
@@ -427,11 +413,11 @@ async function resolveSidecar(binInfo) {
 }
 
 async function resolveResource(binInfo) {
-  const { file, downloadURL, localPath, dir } = binInfo
+  const { file, downloadURL, dir } = binInfo
   const baseDir = dir ?? RESOURCES_DIR
   const targetPath = path.join(baseDir, file)
 
-  if (!FORCE && fs.existsSync(targetPath) && !downloadURL && !localPath) {
+  if (!FORCE && fs.existsSync(targetPath) && !downloadURL) {
     log_success(`"${file}" already exists, skipping`)
     return
   }
@@ -444,16 +430,6 @@ async function resolveResource(binInfo) {
     await fsp.mkdir(baseDir, { recursive: true })
     await downloadFile(downloadURL, targetPath)
     await updateHashCache(targetPath)
-  }
-
-  if (localPath) {
-    if (!(await hasFileChanged(localPath, targetPath))) {
-      return
-    }
-    await fsp.mkdir(baseDir, { recursive: true })
-    await fsp.copyFile(localPath, targetPath)
-    await updateHashCache(targetPath)
-    log_success(`Copied file: ${file}`)
   }
 
   log_success(`${file} finished`)
@@ -479,9 +455,9 @@ const resolvePlugin = async () => {
       await downloadFile(url, tempZip)
     }
     const zip = new AdmZip(tempZip)
-    zip
-      .getEntries()
-      .forEach((entry) => log_debug(`"SimpleSC" entry`, entry.entryName))
+    zip.getEntries().forEach((entry) => {
+      log_debug('"SimpleSC" entry', entry.entryName)
+    })
     zip.extractAllTo(tempDir, true)
     if (fs.existsSync(tempDll)) {
       await fsp.cp(tempDll, pluginPath, { recursive: true, force: true })
@@ -594,17 +570,6 @@ const resolveEnableLoopback = () =>
     downloadURL: `https://github.com/Kuingsmile/uwp-tool/releases/download/latest/enableLoopback.exe`,
   })
 
-const resolveSetDnsScript = () =>
-  resolveResource({
-    file: 'set_dns.sh',
-    localPath: path.join(cwd, 'scripts/set_dns.sh'),
-  })
-const resolveUnSetDnsScript = () =>
-  resolveResource({
-    file: 'unset_dns.sh',
-    localPath: path.join(cwd, 'scripts/unset_dns.sh'),
-  })
-
 // =======================
 // Tasks
 // =======================
@@ -639,18 +604,6 @@ const tasks = [
     retry: 5,
     unixOnly: platform === 'linux' || platform === 'darwin',
   },
-  {
-    name: 'set_dns_script',
-    func: resolveSetDnsScript,
-    retry: 5,
-    macosOnly: true,
-  },
-  {
-    name: 'unset_dns_script',
-    func: resolveUnSetDnsScript,
-    retry: 5,
-    macosOnly: true,
-  },
 ]
 
 async function runTask() {
@@ -658,7 +611,6 @@ async function runTask() {
   if (!task) return
   if (task.unixOnly && platform === 'win32') return runTask()
   if (task.winOnly && platform !== 'win32') return runTask()
-  if (task.macosOnly && platform !== 'darwin') return runTask()
   if (task.linuxOnly && platform !== 'linux') return runTask()
 
   for (let i = 0; i < task.retry; i++) {

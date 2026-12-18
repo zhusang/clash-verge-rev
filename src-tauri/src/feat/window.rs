@@ -1,4 +1,4 @@
-use crate::config::Config;
+use crate::config::{CONFIG_UPDATE_LOCK, Config};
 use crate::core::{CoreManager, handle, sysopt};
 use crate::module::lightweight;
 use crate::utils;
@@ -29,18 +29,23 @@ pub async fn quit_with_code(code: i32) {
 
 pub async fn prepare_exit() -> bool {
     let handle = handle::Handle::global();
+    if handle.is_exiting() {
+        return false;
+    }
+    let _settings = CONFIG_UPDATE_LOCK.lock().await;
     if !handle.try_begin_exit() {
         logging!(debug, Type::System, "退出流程已在进行，忽略重复请求");
         return false;
     }
 
     logging!(info, Type::System, "退出前关闭系统代理和虚拟网卡");
-    if !clean_async().await {
+    if let Err(err) = clean_async().await {
         handle.cancel_exit();
-        logging!(error, Type::System, "网络清理未完成，已取消退出，可重试");
+        logging!(error, Type::System, "网络清理未完成，已取消退出: {err:#}");
+        handle::Handle::refresh_verge();
         handle::Handle::app_handle()
             .dialog()
-            .message("未能完成系统代理或虚拟网卡的关闭，已取消退出。请检查日志后重试退出。")
+            .message(format!("网络清理未完成，已取消退出。{err:#}"))
             .title("DinoVPN")
             .kind(MessageDialogKind::Error)
             .show(|_| {});
@@ -54,82 +59,39 @@ pub async fn prepare_exit() -> bool {
     true
 }
 
-pub async fn clean_async() -> bool {
+pub async fn clean_async() -> anyhow::Result<()> {
     logging!(info, Type::System, "开始执行异步清理操作...");
 
-    let network_task = tokio::task::spawn(clean_network(
+    clean_network(
         sysopt::Sysopt::global().reset_sysproxy(),
         CoreManager::global().shutdown_for_exit(),
-    ));
-
-    // DNS恢复（仅macOS）
-    let dns_task = tokio::task::spawn(async {
-        #[cfg(target_os = "macos")]
-        match timeout(
-            Duration::from_millis(1000),
-            crate::utils::resolve::dns::restore_public_dns(),
-        )
-        .await
-        {
-            Ok(_) => {
-                logging!(info, Type::Window, "DNS设置已恢复");
-                true
-            }
-            Err(_) => {
-                logging!(warn, Type::Window, "Warning: 恢复DNS设置超时");
-                false
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
-        true
-    });
-
-    // 并行执行清理任务
-    let (network_result, dns_result) = tokio::join!(network_task, dns_task);
-
-    let network_success = network_result.unwrap_or_default();
-    let dns_success = dns_result.unwrap_or_default();
-
-    let all_success = network_success && dns_success;
-
-    logging!(
-        info,
-        Type::System,
-        "异步关闭操作完成 - 网络: {}, DNS: {}, 总体: {}",
-        network_success,
-        dns_success,
-        all_success
-    );
-
-    all_success
+    )
+    .await
 }
 
 async fn clean_network(
     proxy: impl Future<Output = anyhow::Result<()>> + Send,
     core: impl Future<Output = anyhow::Result<()>> + Send,
-) -> bool {
+) -> anyhow::Result<()> {
     // 先关闭系统代理，避免核心停止后系统仍将流量发往已关闭的端口。
-    if !cleanup_step("系统代理", Duration::from_secs(5), proxy).await {
-        return false;
-    }
+    // macOS combines proxy and DNS restoration, including time for the native prompt.
+    let limit = if cfg!(target_os = "macos") { 180 } else { 5 };
+    cleanup_step("系统网络设置", Duration::from_secs(limit), proxy).await?;
     cleanup_step("TUN和核心", Duration::from_secs(10), core).await
 }
 
-async fn cleanup_step(name: &str, limit: Duration, operation: impl Future<Output = anyhow::Result<()>> + Send) -> bool {
-    match timeout(limit, operation).await {
-        Ok(Ok(())) => {
-            logging!(info, Type::System, "{name}已关闭");
-            true
-        }
-        Ok(Err(e)) => {
-            logging!(error, Type::System, "关闭{name}失败: {e}");
-            false
-        }
-        Err(_) => {
-            logging!(error, Type::System, "关闭{name}超时");
-            false
-        }
-    }
+async fn cleanup_step(
+    name: &str,
+    limit: Duration,
+    operation: impl Future<Output = anyhow::Result<()>> + Send,
+) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    timeout(limit, operation)
+        .await
+        .with_context(|| format!("清理{name}超时"))?
+        .with_context(|| format!("清理{name}失败"))?;
+    logging!(info, Type::System, "{name}清理完成");
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -174,7 +136,7 @@ mod tests {
             },
         )
         .await;
-        assert!(success);
+        assert!(success.is_ok());
         assert_eq!(step.load(Ordering::SeqCst), 2);
     }
 
@@ -186,17 +148,25 @@ mod tests {
             Ok(())
         })
         .await;
-        assert!(!success);
+        assert!(success.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
     async fn core_failure_is_not_reported_as_success() {
-        assert!(!clean_network(async { Ok(()) }, async { Err(anyhow::anyhow!("停止核心失败")) }).await);
+        assert!(
+            clean_network(async { Ok(()) }, async { Err(anyhow::anyhow!("停止核心失败")) })
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
     async fn cleanup_timeout_is_not_reported_as_success() {
-        assert!(!cleanup_step("测试", Duration::from_millis(1), std::future::pending()).await);
+        assert!(
+            cleanup_step("测试", Duration::from_millis(1), std::future::pending())
+                .await
+                .is_err()
+        );
     }
 }

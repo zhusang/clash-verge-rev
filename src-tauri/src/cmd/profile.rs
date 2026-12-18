@@ -24,6 +24,11 @@ use std::time::Duration;
 
 static CURRENT_SWITCHING_PROFILE: AtomicBool = AtomicBool::new(false);
 
+// macOS can wait for a native authorization dialog before a DNS change or its rollback.
+const fn update_timeout(seconds: u64) -> Duration {
+    Duration::from_secs(if cfg!(target_os = "macos") { 300 } else { seconds })
+}
+
 #[tauri::command]
 pub async fn get_profiles() -> CmdResult<SharedDraft<IProfiles>> {
     logging!(debug, Type::Cmd, "获取配置文件列表");
@@ -172,24 +177,21 @@ pub async fn delete_profile(index: String) -> CmdResult {
         logging!(warn, Type::Cmd, "Warning: 异步更新托盘菜单失败: {e}");
     }
     if should_update {
-        match tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            CoreManager::global().update_config(),
-        )
-        .await
-        {
-            Ok(Ok(_)) => {
+        let limit = update_timeout(10);
+        match tokio::time::timeout(limit, CoreManager::global().update_config()).await {
+            Ok(Ok((true, _))) => {
                 handle::Handle::refresh_clash();
                 // 发送配置变更通知
                 logging!(info, Type::Cmd, "[删除订阅] 发送配置变更通知: {}", index);
                 handle::Handle::notify_profile_changed(&index);
             }
+            Ok(Ok((false, message))) => return Err(message),
             Ok(Err(e)) => {
                 logging!(error, Type::Cmd, "{}", e);
                 return Err(e.to_string().into());
             }
             Err(_) => {
-                let err_msg = "update_config timeout (10s)";
+                let err_msg = format!("update_config timeout ({}s)", limit.as_secs());
                 logging!(error, Type::Cmd, "{}", err_msg);
                 return Err(err_msg.into());
             }
@@ -342,7 +344,10 @@ async fn handle_update_error<E: std::fmt::Display>(e: E) -> CmdResult<bool> {
 }
 
 async fn handle_timeout(current_profile: Option<&String>) -> CmdResult<bool> {
-    let timeout_msg = "配置更新超时(30秒)，可能是配置验证或核心通信阻塞";
+    let timeout_msg = format!(
+        "配置更新超时({}秒)，请检查配置验证和网络设置",
+        update_timeout(30).as_secs()
+    );
     logging!(error, Type::Cmd, "{}", timeout_msg);
     Config::profiles().await.discard();
     if let Some(prev_profile) = current_profile {
@@ -356,7 +361,7 @@ async fn perform_config_update(current_value: Option<&String>, current_profile: 
     defer! {
         CURRENT_SWITCHING_PROFILE.store(false, Ordering::Release);
     }
-    let update_result = tokio::time::timeout(Duration::from_secs(30), CoreManager::global().update_config()).await;
+    let update_result = tokio::time::timeout(update_timeout(30), CoreManager::global().update_config()).await;
 
     match update_result {
         Ok(Ok((true, _))) => handle_success(current_value).await,

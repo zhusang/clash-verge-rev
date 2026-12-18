@@ -1,6 +1,6 @@
 use crate::{
-    config::{Config, IVerge},
-    core::{CoreManager, handle},
+    config::{CONFIG_UPDATE_LOCK, Config, IVerge},
+    core::{CoreManager, handle, manager::ConfigUpdate},
     feat,
     utils::resolve::dns,
 };
@@ -298,10 +298,15 @@ async fn restore_tun_and_restart(was_tun_enabled: bool, tun_temporarily_disabled
             ..IVerge::default()
         };
         feat::patch_verge(&enable_tun, false).await?;
-    } else {
-        Config::generate().await?;
+        return CoreManager::global().restart_core().await;
     }
-    CoreManager::global().restart_core().await
+    let _settings = CONFIG_UPDATE_LOCK.lock().await;
+    CoreManager::global()
+        .update_settings(ConfigUpdate {
+            restart: true,
+            ..ConfigUpdate::default()
+        })
+        .await
 }
 
 /// 并发探测默认路由下的纯 IP TCP 连通性

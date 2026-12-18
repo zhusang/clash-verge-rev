@@ -38,6 +38,7 @@ pub async fn toggle_system_proxy() -> bool {
         }
         Err(err) => {
             logging!(error, Type::ProxyMode, "{err}");
+            handle::Handle::notice_message("set_config::error", format!("{err:#}"));
             current
         }
     }
@@ -83,6 +84,7 @@ pub async fn toggle_tun_mode(not_save_file: Option<bool>) -> bool {
         }
         Err(err) => {
             logging!(error, Type::ProxyMode, "{err}");
+            handle::Handle::notice_message("set_config::error", format!("{err:#}"));
             current
         }
     }

@@ -1,6 +1,6 @@
 use super::{CoreManager, RunningMode};
 use crate::cmd::StringifyErr as _;
-use crate::config::{Config, IVerge};
+use crate::config::{CONFIG_UPDATE_LOCK, Config, IVerge};
 use crate::core::handle::Handle;
 use crate::core::manager::CLASH_LOGGER;
 use crate::core::service::{SERVICE_MANAGER, ServiceStatus};
@@ -14,6 +14,7 @@ use tokio::time::{Duration, timeout};
 
 impl CoreManager {
     pub async fn start_core(&self) -> Result<()> {
+        let _settings = CONFIG_UPDATE_LOCK.lock().await;
         let _guard = self.lifecycle_lock.lock().await;
         self.start_core_inner().await
     }
@@ -76,6 +77,12 @@ impl CoreManager {
     }
 
     pub async fn restart_core(&self) -> Result<()> {
+        let _settings = CONFIG_UPDATE_LOCK.lock().await;
+        self.restart_core_locked().await
+    }
+
+    // Starting the core reads the latest runtime draft. Only use it after DNS authorization.
+    pub(super) async fn restart_core_locked(&self) -> Result<()> {
         let _guard = self.lifecycle_lock.lock().await;
         ensure!(!Handle::global().is_exiting(), "应用正在退出，不能重启核心");
         logging!(info, Type::Core, "Restarting core");

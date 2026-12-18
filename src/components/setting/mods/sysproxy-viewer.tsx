@@ -170,8 +170,11 @@ export const SysproxyViewer = forwardRef<DialogRef>((props, ref) => {
         // Otherwise (e.g. TUN mode with an OS proxy set by another app) this
         // would turn system proxy on and force TUN mode off.
         if (enabled && isProxyActive) {
-          await patchVergeConfig({ enable_system_proxy: false })
-          await sleep(200)
+          // macOS can change the endpoint in one authorized operation.
+          if (systemName !== 'macos') {
+            await patchVergeConfig({ enable_system_proxy: false })
+            await sleep(200)
+          }
           await patchVergeConfig({ enable_system_proxy: true })
           await invalidateProxyState()
         }
@@ -181,7 +184,13 @@ export const SysproxyViewer = forwardRef<DialogRef>((props, ref) => {
     }
 
     updateProxy()
-  }, [clashConfig?.mixedPort, value.pac, enabled, invalidateProxyState])
+  }, [
+    clashConfig?.mixedPort,
+    value.pac,
+    enabled,
+    invalidateProxyState,
+    systemName,
+  ])
 
   const { systemProxyAddress } = useAppData()
 
@@ -417,7 +426,9 @@ export const SysproxyViewer = forwardRef<DialogRef>((props, ref) => {
             await invalidateProxyState()
 
             // 如果需要重置代理且代理当前启用
-            if (needResetProxy && enabled) {
+            // macOS has already applied and verified this patch. Toggling it
+            // twice would ask twice more and could leave the proxy switched off.
+            if (systemName !== 'macos' && needResetProxy && enabled) {
               const [currentSysProxy, currentAutoProxy] = await Promise.all([
                 getSystemProxy(),
                 getAutotemProxy(),

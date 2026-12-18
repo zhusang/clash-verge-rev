@@ -1,15 +1,20 @@
 use super::CoreManager;
 use crate::{
-    config::{Config, ConfigType, runtime::IRuntime},
+    config::{CONFIG_UPDATE_LOCK, Config, ConfigType, runtime::IRuntime},
     constants::timing,
     core::{handle, validate::CoreConfigValidator},
     utils::{dirs, help},
 };
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use clash_verge_logging::{Type, logging};
 use smartstring::alias::String;
-use std::{collections::HashSet, path::PathBuf, time::Instant};
-use tauri_plugin_mihomo::Error as MihomoError;
+use std::{collections::HashSet, time::Instant};
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ConfigUpdate {
+    pub mode_change: bool,
+    pub restart: bool,
+}
 
 impl CoreManager {
     pub async fn use_default_config(&self, error_key: &str, error_msg: &str) -> Result<()> {
@@ -32,6 +37,7 @@ impl CoreManager {
     }
 
     pub async fn update_config(&self) -> Result<(bool, String)> {
+        let _settings = CONFIG_UPDATE_LOCK.lock().await;
         if handle::Handle::global().is_exiting() {
             return Ok((true, String::new()));
         }
@@ -40,7 +46,8 @@ impl CoreManager {
             return Ok((true, String::new()));
         }
 
-        self.perform_config_update().await
+        Config::generate().await?;
+        self.apply_validated_config(ConfigUpdate::default()).await
     }
 
     fn should_update_config(&self) -> bool {
@@ -57,60 +64,77 @@ impl CoreManager {
         true
     }
 
-    async fn perform_config_update(&self) -> Result<(bool, String)> {
+    pub async fn update_proxy_chain(&self, proxy_chain: Option<serde_yaml_ng::Value>) -> Result<(bool, String)> {
+        let _settings = CONFIG_UPDATE_LOCK.lock().await;
+        anyhow::ensure!(!handle::Handle::global().is_exiting(), "应用正在退出，已取消更新代理链");
+        Config::runtime()
+            .await
+            .edit_draft(|d| d.update_proxy_chain_config(proxy_chain));
+        self.apply_validated_config(ConfigUpdate::default()).await
+    }
+
+    /// The caller holds CONFIG_UPDATE_LOCK. Explicit settings changes bypass the profile reload debounce.
+    pub(crate) async fn update_settings(&self, update: ConfigUpdate) -> Result<()> {
+        anyhow::ensure!(!handle::Handle::global().is_exiting(), "应用正在退出，已取消更新配置");
         Config::generate().await?;
-        self.apply_generate_config().await
-    }
-
-    pub async fn apply_generate_config(&self) -> Result<(bool, String)> {
-        match CoreConfigValidator::global().validate_config().await {
-            Ok((true, _)) => {
-                let run_path = Config::generate_file(ConfigType::Run).await?;
-                self.apply_config(run_path).await?;
-                Ok((true, String::new()))
-            }
-            Ok((false, error_msg)) => {
-                Config::runtime().await.discard();
-                Ok((false, error_msg))
-            }
-            Err(e) => {
-                Config::runtime().await.discard();
-                Err(e)
-            }
+        let (valid, message) = self.apply_validated_config(update).await?;
+        if !valid {
+            let kind = if update.mode_change { "TUN 配置" } else { "配置" };
+            anyhow::bail!("{kind}验证失败: {message}");
         }
+        Ok(())
     }
 
-    async fn apply_config(&self, path: PathBuf) -> Result<()> {
-        let path = dirs::path_to_str(&path)?;
-        match self.reload_config(path).await {
-            Ok(_) => {
-                Config::runtime().await.apply();
-                logging!(info, Type::Core, "Configuration applied");
-                Ok(())
+    async fn apply_validated_config(&self, update: ConfigUpdate) -> Result<(bool, String)> {
+        let validation = CoreConfigValidator::global().validate_config().await;
+        if !matches!(validation, Ok((true, _))) {
+            Config::runtime().await.discard();
+            return validation;
+        }
+        #[cfg(target_os = "macos")]
+        if let Err(err) = crate::utils::resolve::dns::sync_runtime(update.mode_change).await {
+            Config::runtime().await.discard();
+            return Err(err);
+        }
+        if let Err(err) = self.apply_config(update.restart).await {
+            Config::runtime().await.discard();
+            if let Err(save_err) = Config::generate_file(ConfigType::Run).await {
+                logging!(error, Type::Config, "恢复原运行配置文件失败: {save_err:#}");
             }
-            Err(err) => {
-                logging!(
-                    warn,
-                    Type::Core,
-                    "Failed to apply configuration by mihomo api, restart core to apply it, error msg: {err}"
-                );
-                match self.restart_core().await {
-                    Ok(_) => {
-                        Config::runtime().await.apply();
-                        logging!(info, Type::Core, "Configuration applied after restart");
-                        Ok(())
-                    }
-                    Err(err) => {
-                        logging!(error, Type::Core, "Failed to restart core: {}", err);
-                        Config::runtime().await.discard();
-                        Err(anyhow!("Failed to apply config: {}", err))
-                    }
+            #[cfg(target_os = "macos")]
+            {
+                if update.mode_change {
+                    Config::verge().await.discard();
+                }
+                if let Err(rollback) = crate::utils::resolve::dns::sync_runtime(update.mode_change).await {
+                    logging!(error, Type::Network, "回滚系统网络设置失败: {rollback:#}");
+                    anyhow::bail!("{err:#}，恢复网络设置失败: {rollback:#}");
+                }
+                if update.mode_change {
+                    crate::core::sysopt::Sysopt::global().refresh_guard().await;
                 }
             }
+            return Err(err);
         }
+        Config::runtime().await.apply();
+        logging!(info, Type::Core, "Configuration applied");
+        Ok((true, String::new()))
     }
 
-    async fn reload_config(&self, path: &str) -> Result<(), MihomoError> {
-        handle::Handle::mihomo().await.reload_config(true, path).await
+    async fn apply_config(&self, restart: bool) -> Result<()> {
+        if !restart {
+            let run_path = Config::generate_file(ConfigType::Run).await?;
+            let path = dirs::path_to_str(&run_path)?;
+            let reload = handle::Handle::mihomo().await.reload_config(true, path).await;
+            match reload {
+                Ok(()) => return Ok(()),
+                Err(err) => logging!(
+                    warn,
+                    Type::Core,
+                    "Failed to reload configuration, restarting core: {err}"
+                ),
+            }
+        }
+        self.restart_core_locked().await
     }
 }

@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useLocalStorage } from 'foxact/use-local-storage'
-import { useCallback, useEffect, useRef } from 'react'
-import { type Message, type MihomoWebSocket } from 'tauri-plugin-mihomo-api'
+import { useCallback, useEffect, useEffectEvent, useRef } from 'react'
+import type { Message, MihomoWebSocket } from 'tauri-plugin-mihomo-api'
 
 export const RECONNECT_DELAY_MS = 1000
 
@@ -11,7 +11,7 @@ export const RECONNECT_DELAY_MS = 1000
  * against the current cache entry before calling `queryClient.setQueryData`.
  */
 type NextFn<T> = (
-  error?: any,
+  error?: unknown,
   data?: T | ((current?: T) => T | undefined),
 ) => void
 
@@ -84,23 +84,29 @@ export const useMihomoWsSubscription = <T>(
     [queryClient, fallbackData],
   )
 
+  // Hidden pages stay mounted. Their disabled queries must keep their own data type.
+  const queryKey = subscriptionCacheKey
+    ? [subscriptionCacheKey]
+    : ['$sub$__disabled__', storageKey]
   const response = useQuery<T>({
-    queryKey: subscriptionCacheKey
-      ? [subscriptionCacheKey]
-      : ['$sub$__disabled__'],
-    queryFn: () =>
-      queryClient.getQueryData<T>([subscriptionCacheKey!]) ?? fallbackData,
-    initialData: () =>
-      queryClient.getQueryData<T>([
-        subscriptionCacheKey ?? '$sub$__disabled__',
-      ]) ?? fallbackData,
+    queryKey,
+    queryFn: () => queryClient.getQueryData<T>(queryKey) ?? fallbackData,
+    initialData: () => fallbackData,
     staleTime: Infinity,
     gcTime: 30_000,
     enabled: subscriptionCacheKey !== null,
   })
 
+  // Inline factories change on each render. Take a snapshot when a subscription starts.
+  const getHandlers = useEffectEvent(() => ({
+    connect,
+    setupHandlers,
+    resolveNextData,
+  }))
+
   useEffect(() => {
     if (!subscriptionCacheKey) return
+    const { connect, setupHandlers, resolveNextData } = getHandlers()
 
     let isMounted = true
 
@@ -154,7 +160,7 @@ export const useMihomoWsSubscription = <T>(
       }
 
       wrappedNext = (
-        error?: any,
+        error?: unknown,
         data?: T | ((current?: T) => T | undefined),
       ) => {
         if (error !== undefined && error !== null) {
@@ -222,7 +228,7 @@ export const useMihomoWsSubscription = <T>(
         }
 
         ws_.addListener(handleMessage)
-      } catch (ignoreError) {
+      } catch {
         if (!wsRef.current && isMounted) {
           timeoutRef.current = setTimeout(connectWs, RECONNECT_DELAY_MS)
         }
@@ -240,9 +246,7 @@ export const useMihomoWsSubscription = <T>(
       wsFirstConnectionRef.current = true
       cleanupAll()
     }
-    // eslint-disable-next-line react-compiler/react-compiler
-    // eslint-disable-next-line react-hooks/exhaustive-deps, @eslint-react/exhaustive-deps
-  }, [subscriptionCacheKey])
+  }, [subscriptionCacheKey, queryClient, throttleMs])
 
   const refresh = useCallback(() => {
     if (subscriptionCacheKey) {

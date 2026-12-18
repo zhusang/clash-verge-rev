@@ -36,7 +36,8 @@ const filterLogsByLevel = (
 const appendLogs = (
   current: ILogItem[] | undefined,
   incoming: ILogItem[],
-): ILogItem[] => clampLogs([...(current ?? []), ...incoming])
+): ILogItem[] =>
+  clampLogs([...(Array.isArray(current) ? current : []), ...incoming])
 
 export const useLogData = (options?: { enabled?: boolean }) => {
   const enabled = options?.enabled ?? true
@@ -107,7 +108,7 @@ export const useLogData = (options?: { enabled?: boolean }) => {
           const logs = await getClashLogs()
           if (isMounted()) {
             next(null, (current) => {
-              if (!current || current.length === 0) {
+              if (!Array.isArray(current) || current.length === 0) {
                 return clampLogs(filterLogsByLevel(logs, allowedTypes))
               }
               return current

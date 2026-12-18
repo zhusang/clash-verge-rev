@@ -40,7 +40,7 @@ const LogPage = ({ active = true }: LogPageProps) => {
   } = useLogData({ enabled: active })
 
   const filterLogs = useMemo(() => {
-    if (!logData || logData.length === 0) {
+    if (!Array.isArray(logData) || logData.length === 0) {
       return []
     }
 
@@ -54,8 +54,7 @@ const LogPage = ({ active = true }: LogPageProps) => {
       const matchesSearch = match(searchText)
 
       return (
-        (logState == 'all' ? true : data.type.includes(logState)) &&
-        matchesSearch
+        (logState === 'all' || data.type.includes(logState)) && matchesSearch
       )
     })
   }, [logData, logState, match])

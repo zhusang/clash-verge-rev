@@ -1,7 +1,8 @@
 use crate::{
-    config::{Config, IVerge},
+    config::{CONFIG_UPDATE_LOCK, Config, IVerge},
     core::{
-        CoreManager, autostart, handle, hotkey, logger::Logger, sysopt, traffic_usage::TrafficUsageCollector, tray,
+        CoreManager, autostart, handle, hotkey, logger::Logger, manager::ConfigUpdate, sysopt,
+        traffic_usage::TrafficUsageCollector, tray,
     },
     module::{auto_backup::AutoBackupManager, lightweight},
 };
@@ -13,26 +14,21 @@ use serde_yaml_ng::Mapping;
 
 /// Patch Clash configuration
 pub async fn patch_clash(patch: &Mapping) -> Result<()> {
+    let _lock = CONFIG_UPDATE_LOCK.lock().await;
+    anyhow::ensure!(!handle::Handle::global().is_exiting(), "应用正在退出，已取消更新配置");
     Config::clash().await.edit_draft(|d| d.patch_config(patch));
 
-    let res = {
-        // 激活订阅
-        if patch.get("secret").is_some() || patch.get("external-controller").is_some() {
-            Config::generate().await?;
-            CoreManager::global().restart_core().await?;
-        } else {
+    let update = ConfigUpdate {
+        restart: patch.get("secret").is_some() || patch.get("external-controller").is_some(),
+        ..ConfigUpdate::default()
+    };
+    match CoreManager::global().update_settings(update).await {
+        Ok(()) => {
+            Config::clash().await.apply();
             if patch.get("mode").is_some() {
                 tray::Tray::global().update_menu_and_icon().await;
             }
-            Config::runtime().await.edit_draft(|d| d.patch_config(patch));
-            CoreManager::global().update_config().await?;
-        }
-        handle::Handle::refresh_clash();
-        <Result<()>>::Ok(())
-    };
-    match res {
-        Ok(()) => {
-            Config::clash().await.apply();
+            handle::Handle::refresh_clash();
             // 分离数据获取和异步调用
             let clash_data = Config::clash().await.data_arc();
             clash_data.save_config().await?;
@@ -155,6 +151,8 @@ fn determine_update_flags(patch: &IVerge) -> UpdateFlags {
         update_flags.insert(UpdateFlags::SYS_PROXY | UpdateFlags::GROUP_SYS_TRAY);
     }
     if proxy_bypass.is_some()
+        || patch.proxy_host.is_some()
+        || patch.use_default_bypass.is_some()
         || pac_content.is_some()
         || pac.is_some()
         || enable_proxy_guard.is_some()
@@ -202,12 +200,12 @@ fn determine_update_flags(patch: &IVerge) -> UpdateFlags {
 #[allow(clippy::cognitive_complexity)]
 async fn process_terminated_flags(update_flags: UpdateFlags, patch: &IVerge) -> Result<()> {
     // Process updates based on flags
-    if update_flags.contains(UpdateFlags::RESTART_CORE) {
-        Config::generate().await?;
-        CoreManager::global().restart_core().await?;
-    }
-    if update_flags.contains(UpdateFlags::CLASH_CONFIG) {
-        CoreManager::global().update_config().await?;
+    if update_flags.intersects(UpdateFlags::CLASH_CONFIG | UpdateFlags::RESTART_CORE) {
+        let update = ConfigUpdate {
+            mode_change: update_flags.contains(UpdateFlags::CLASH_CONFIG),
+            restart: update_flags.contains(UpdateFlags::RESTART_CORE),
+        };
+        CoreManager::global().update_settings(update).await?;
         handle::Handle::refresh_clash();
     }
     if update_flags.contains(UpdateFlags::VERGE_CONFIG) {
@@ -225,7 +223,10 @@ async fn process_terminated_flags(update_flags: UpdateFlags, patch: &IVerge) -> 
         clash_verge_i18n::set_locale(language.as_str());
     }
     if update_flags.contains(UpdateFlags::SYS_PROXY) {
-        sysopt::Sysopt::global().update_sysproxy().await?;
+        // macOS reconciles both settings in the same authorization as the TUN change.
+        if !cfg!(target_os = "macos") || !update_flags.contains(UpdateFlags::CLASH_CONFIG) {
+            sysopt::Sysopt::global().update_sysproxy().await?;
+        }
         sysopt::Sysopt::global().refresh_guard().await;
     }
     if update_flags.contains(UpdateFlags::HOTKEY)
@@ -234,15 +235,18 @@ async fn process_terminated_flags(update_flags: UpdateFlags, patch: &IVerge) -> 
         hotkey::Hotkey::global().update(hotkeys.to_owned()).await?;
     }
     if update_flags.contains(UpdateFlags::SYSTRAY_MENU) {
-        tray::Tray::global().update_menu().await?;
+        logging_error!(Type::Tray, tray::Tray::global().update_menu().await);
     }
     if update_flags.contains(UpdateFlags::SYSTRAY_ICON) {
-        tray::Tray::global()
-            .update_icon(&Config::verge().await.latest_arc())
-            .await?;
+        logging_error!(
+            Type::Tray,
+            tray::Tray::global()
+                .update_icon(&Config::verge().await.latest_arc())
+                .await
+        );
     }
     if update_flags.contains(UpdateFlags::SYSTRAY_TOOLTIP) {
-        tray::Tray::global().update_tooltip().await?;
+        logging_error!(Type::Tray, tray::Tray::global().update_tooltip().await);
     }
     if update_flags.contains(UpdateFlags::SYSTRAY_CLICK_BEHAVIOR) {
         tray::Tray::global().update_click_behavior().await?;
@@ -315,6 +319,8 @@ fn resolve_exclusive_modes(patch: &IVerge, sysproxy_on: bool, tun_on: bool) -> O
 }
 
 pub async fn patch_verge(patch: &IVerge, not_save_file: bool) -> Result<()> {
+    let _lock = CONFIG_UPDATE_LOCK.lock().await;
+    anyhow::ensure!(!handle::Handle::global().is_exiting(), "应用正在退出，已取消更新设置");
     let resolved = {
         let current = Config::verge().await.latest_arc();
         resolve_exclusive_modes(
@@ -337,13 +343,10 @@ pub async fn patch_verge(patch: &IVerge, not_save_file: bool) -> Result<()> {
 
     let update_flags = determine_update_flags(patch);
     logging!(debug, Type::Setup, "Determined update flags: {:?}", update_flags);
-    let process_flag_result: std::result::Result<(), anyhow::Error> = {
-        process_terminated_flags(update_flags, patch).await?;
-        Ok(())
-    };
-
-    if let Err(err) = process_flag_result {
+    if let Err(err) = process_terminated_flags(update_flags, patch).await {
         Config::verge().await.discard();
+        handle::Handle::refresh_verge();
+        logging!(error, Type::Setup, "未能应用设置: {err:#}");
         return Err(err);
     }
     Config::verge().await.apply();

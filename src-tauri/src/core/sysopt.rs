@@ -35,24 +35,16 @@ static DEFAULT_BYPASS: &str = "localhost,127.0.0.1,192.168.0.0/16,10.0.0.0/8,172
 static DEFAULT_BYPASS: &str =
     "127.0.0.1,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,localhost,*.local,*.crashlytics.com,<local>";
 
-async fn get_bypass() -> String {
-    let use_default = Config::verge().await.latest_arc().use_default_bypass.unwrap_or(true);
-    let res = {
-        let verge = Config::verge().await;
-        let verge = verge.latest_arc();
-        verge.system_proxy_bypass.clone()
-    };
-    let custom_bypass = match res {
-        Some(bypass) => bypass,
-        None => "".into(),
-    };
+fn get_bypass(verge: &IVerge) -> String {
+    let use_default = verge.use_default_bypass.unwrap_or(true);
+    let custom_bypass = verge.system_proxy_bypass.as_deref().unwrap_or_default();
 
     if custom_bypass.is_empty() {
         DEFAULT_BYPASS.into()
     } else if use_default {
         format!("{DEFAULT_BYPASS},{custom_bypass}").into()
     } else {
-        custom_bypass
+        custom_bypass.into()
     }
 }
 
@@ -97,109 +89,167 @@ impl Sysopt {
         if Handle::global().is_exiting() {
             return;
         }
-        let (sys, auto) = &*self.inner_proxy.read();
-        if sys.enable
-            && let Ok(actual) = Sysproxy::get_system_proxy()
-            && actual != *sys
-            && let Err(e) = sys.set_system_proxy()
-        {
-            logging!(warn, Type::Core, "恢复系统代理失败: {e}");
+        let desired = self.inner_proxy.read().clone();
+        let (sys, auto) = &desired;
+        let needs_update = (sys.enable && Sysproxy::get_system_proxy().is_ok_and(|actual| actual != *sys))
+            || (auto.enable && Autoproxy::get_auto_proxy().is_ok_and(|actual| actual != *auto));
+        if !needs_update {
+            return;
         }
-        if auto.enable
-            && let Ok(actual) = Autoproxy::get_auto_proxy()
-            && actual != *auto
-            && let Err(e) = auto.set_auto_proxy()
+        #[cfg(target_os = "macos")]
+        if let Err(e) = crate::utils::macos_network::sync(Some(&desired), None).await {
+            // A cancelled prompt must not come back every guard interval.
+            logging!(warn, Type::Core, "恢复系统代理失败，暂停守护: {e:#}");
+            Handle::notice_message("set_config::error", format!("恢复系统代理失败，已暂停守护：{e:#}"));
+            self.stop_guard();
+        }
+        #[cfg(not(target_os = "macos"))]
         {
-            logging!(warn, Type::Core, "恢复PAC代理失败: {e}");
+            let result = if sys.enable {
+                sys.set_system_proxy()
+            } else {
+                auto.set_auto_proxy()
+            };
+            if let Err(e) = result {
+                logging!(warn, Type::Core, "恢复系统代理失败: {e}");
+            }
         }
     }
 
-    /// init the sysproxy
-    #[allow(clippy::unused_async)]
     pub async fn update_sysproxy(&self) -> Result<()> {
-        let _lock = self.update_lock.lock().await;
-        if Handle::global().is_exiting() {
-            return Ok(());
-        }
+        self.update_network(None).await
+    }
 
-        let verge = Config::verge().await.latest_arc();
+    async fn configured_proxy(verge: &IVerge) -> (Sysproxy, Autoproxy) {
         let port = match verge.verge_mixed_port {
             Some(port) => port,
             None => Config::clash().await.latest_arc().get_mixed_port(),
         };
-        let pac_port = IVerge::get_singleton_port();
-        let (sys_enable, pac_enable, proxy_host) = (
-            verge.enable_system_proxy.unwrap_or_default(),
-            verge.proxy_auto_config.unwrap_or_default(),
-            verge.proxy_host.clone().unwrap_or_else(|| String::from("127.0.0.1")),
-        );
-        // 先 await, 避免持有锁导致的 Send 问题
-        let bypass = get_bypass().await;
+        let host = verge.proxy_host.as_deref().unwrap_or("127.0.0.1");
+        let enabled = verge.enable_system_proxy.unwrap_or_default();
+        let pac = verge.proxy_auto_config.unwrap_or_default();
+        (
+            Sysproxy {
+                enable: enabled && !pac,
+                host: host.to_owned(),
+                port,
+                bypass: get_bypass(verge).into(),
+            },
+            Autoproxy {
+                enable: enabled && pac,
+                url: format!("http://{host}:{}/commands/pac", IVerge::get_singleton_port()),
+            },
+        )
+    }
 
-        let (sys, auto) = &mut *self.inner_proxy.write();
-        sys.enable = false;
-        sys.host = proxy_host.clone().into();
-        sys.port = port;
-        sys.bypass = bypass.into();
+    pub async fn update_network(&self, public_dns: Option<bool>) -> Result<()> {
+        let _lock = self.update_lock.lock().await;
+        anyhow::ensure!(!Handle::global().is_exiting(), "应用正在退出，已取消网络设置");
+        let verge = Config::verge().await.latest_arc();
+        let desired = Self::configured_proxy(&verge).await;
 
-        auto.enable = false;
-        auto.url = format!("http://{proxy_host}:{pac_port}/commands/pac");
+        #[cfg(target_os = "macos")]
+        crate::utils::macos_network::sync(Some(&desired), public_dns).await?;
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = public_dns;
+            let (sys, auto) = &desired;
+            if sys.enable {
+                auto.set_auto_proxy()?;
+                sys.set_system_proxy()?;
+            } else {
+                sys.set_system_proxy()?;
+                auto.set_auto_proxy()?;
+            }
+        }
 
-        if !verge.enable_proxy_guard.unwrap_or_default() {
+        // Publish to the guard only after the OS accepted the change.
+        *self.inner_proxy.write() = desired;
+        if !verge.enable_proxy_guard.unwrap_or_default() || !verge.enable_system_proxy.unwrap_or_default() {
             self.stop_guard();
         }
-
-        if !sys_enable && !pac_enable {
-            // disable proxy
-            sys.set_system_proxy()?;
-            auto.set_auto_proxy()?;
-            return Ok(());
-        }
-
-        if pac_enable {
-            sys.enable = false;
-            auto.enable = true;
-            sys.set_system_proxy()?;
-            auto.set_auto_proxy()?;
-            return Ok(());
-        }
-
-        if sys_enable {
-            auto.enable = false;
-            sys.enable = true;
-            auto.set_auto_proxy()?;
-            sys.set_system_proxy()?;
-            return Ok(());
-        }
-
         Ok(())
     }
 
-    /// reset the sysproxy
-    #[allow(clippy::unused_async)]
+    /// Reconcile only endpoints belonging to this app. Never take down another proxy on exit.
     pub async fn reset_sysproxy(&self) -> Result<()> {
         let _lock = self.update_lock.lock().await;
+        let mut desired = self.inner_proxy.read().clone();
+        #[cfg(target_os = "macos")]
+        if desired.1.url.is_empty() {
+            // Initialization may have failed before the guard received its first snapshot.
+            desired = Self::configured_proxy(&Config::verge().await.data_arc()).await;
+        }
+        desired.0.enable = false;
+        desired.1.enable = false;
 
-        // close proxy guard
+        #[cfg(target_os = "macos")]
+        // The aggregate sysproxy getter can hide an owned HTTP/HTTPS proxy behind a foreign SOCKS proxy.
+        crate::utils::macos_network::sync(Some(&desired), Some(false)).await?;
+        #[cfg(not(target_os = "macos"))]
+        {
+            let (sys, auto) = &desired;
+            let sys_result = match Sysproxy::get_system_proxy() {
+                Ok(actual) if owns_proxy(sys, &actual) => sys.set_system_proxy(),
+                Err(err) if self.inner_proxy.read().0.enable => Err(err),
+                _ => Ok(()),
+            };
+            let auto_result = match Autoproxy::get_auto_proxy() {
+                Ok(actual) if owns_pac(auto, &actual) => auto.set_auto_proxy(),
+                Err(err) if self.inner_proxy.read().1.enable => Err(err),
+                _ => Ok(()),
+            };
+            sys_result?;
+            auto_result?;
+        }
         self.stop_guard();
-
-        // 直接关闭所有代理
-        let (sys, auto) = &mut *self.inner_proxy.write();
-        sys.enable = false;
-        auto.enable = false;
-        // 两种代理都要尝试关闭，不能因其中一种失败而跳过另一种。
-        let sys_result = sys.set_system_proxy();
-        let auto_result = auto.set_auto_proxy();
-        sys_result?;
-        auto_result?;
-
+        *self.inner_proxy.write() = desired;
         Ok(())
     }
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
+fn owns_proxy(expected: &Sysproxy, actual: &Sysproxy) -> bool {
+    actual.enable && expected.port != 0 && actual.host == expected.host && actual.port == expected.port
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn owns_pac(expected: &Autoproxy, actual: &Autoproxy) -> bool {
+    actual.enable && !expected.url.is_empty() && actual.url == expected.url
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Sysopt;
+    use super::{Autoproxy, Sysopt, Sysproxy, owns_pac, owns_proxy};
+
+    #[test]
+    fn reset_checks_the_live_host_port_and_pac_url() {
+        let sys = Sysproxy {
+            host: "127.0.0.1".into(),
+            port: 3067,
+            ..Sysproxy::default()
+        };
+        let mut actual = sys.clone();
+        assert!(!owns_proxy(&sys, &actual));
+        actual.enable = true;
+        assert!(owns_proxy(&sys, &actual));
+        actual.port = 7897;
+        assert!(!owns_proxy(&sys, &actual));
+        actual.port = sys.port;
+        actual.host = "192.168.1.2".into();
+        assert!(!owns_proxy(&sys, &actual));
+
+        let pac = Autoproxy {
+            enable: false,
+            url: "http://127.0.0.1:33331/commands/pac".into(),
+        };
+        let mut actual = pac.clone();
+        assert!(!owns_pac(&pac, &actual));
+        actual.enable = true;
+        assert!(owns_pac(&pac, &actual));
+        actual.url = "http://example.com/pac".into();
+        assert!(!owns_pac(&pac, &actual));
+    }
 
     #[tokio::test]
     async fn stopping_guard_cancels_a_pending_task() {

@@ -41,8 +41,12 @@ export const useVerge = () => {
 
   const patchVerge = useCallback(
     async (value: Partial<IVergeConfig>) => {
-      await patchVergeConfig(value)
-      await refetch()
+      try {
+        await patchVergeConfig(value)
+      } finally {
+        // Reset optimistic switches even when the user cancels macOS authorization.
+        await refetch()
+      }
     },
     [refetch],
   )
