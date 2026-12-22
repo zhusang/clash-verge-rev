@@ -53,6 +53,10 @@ export const ProviderButton = () => {
 
   // 检查是否有提供者
   const hasProviders = Object.keys(proxyProviders || {}).length > 0
+  // Inline nodes change with the profile itself and have no independent URL.
+  const remoteProviders = Object.keys(proxyProviders || {}).filter(
+    (name) => String(proxyProviders[name].vehicleType) !== 'Inline',
+  )
 
   // 更新单个代理提供者
   const updateProvider = useLockFn(async (name: string) => {
@@ -86,8 +90,7 @@ export const ProviderButton = () => {
   // 更新所有代理提供者
   const updateAllProviders = useLockFn(async () => {
     try {
-      // 获取所有provider的名称
-      const allProviders = Object.keys(proxyProviders || {})
+      const allProviders = remoteProviders
       if (allProviders.length === 0) {
         showNotice.info('proxies.feedback.notifications.provider.none')
         return
@@ -104,6 +107,7 @@ export const ProviderButton = () => {
       setUpdating(newUpdating)
 
       // 改为串行逐个更新所有provider
+      const failed: string[] = []
       for (const name of allProviders) {
         try {
           await updateProxyProvider(name)
@@ -111,7 +115,7 @@ export const ProviderButton = () => {
           setUpdating((prev) => ({ ...prev, [name]: false }))
         } catch (err) {
           console.error(`更新 ${name} 失败`, err)
-          // 继续执行下一个，不中断整体流程
+          failed.push(name)
         }
       }
 
@@ -119,7 +123,14 @@ export const ProviderButton = () => {
       await refreshProxy()
       await refreshProxyProviders()
 
-      showNotice.success('proxies.feedback.notifications.provider.allUpdated')
+      if (failed.length) {
+        showNotice.error(
+          'proxies.feedback.notifications.provider.genericError',
+          { message: failed.join(', ') },
+        )
+      } else {
+        showNotice.success('proxies.feedback.notifications.provider.allUpdated')
+      }
     } catch (err) {
       showNotice.error('proxies.feedback.notifications.provider.genericError', {
         message: String(err),
@@ -162,6 +173,7 @@ export const ProviderButton = () => {
               <Button
                 variant="contained"
                 size="small"
+                disabled={!remoteProviders.length}
                 onClick={updateAllProviders}
                 aria-label={t('proxies.page.provider.actions.updateAll')}
               >
@@ -318,7 +330,10 @@ export const ProviderButton = () => {
                         onClick={() => {
                           updateProvider(key)
                         }}
-                        disabled={isUpdating}
+                        disabled={
+                          isUpdating ||
+                          String(provider.vehicleType) === 'Inline'
+                        }
                         sx={{
                           animation: isUpdating
                             ? 'spin 1s linear infinite'

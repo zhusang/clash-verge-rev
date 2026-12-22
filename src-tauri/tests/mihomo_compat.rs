@@ -96,3 +96,14 @@ async fn installed_core_responses_are_compatible() -> anyhow::Result<()> {
     assert!(!proxies.proxies.is_empty());
     Ok(())
 }
+
+#[test]
+fn routing_marks_above_127_do_not_hide_all_nodes() -> anyhow::Result<()> {
+    let mut node = proxy_response("Http");
+    node["routing-mark"] = json!(6666);
+    node["provider-name"] = json!("B");
+    let proxies: Proxies = serde_json::from_value(json!({"proxies":{"node":node}}))?;
+    assert_eq!(proxies.proxies["node"].routing_mark, 6666);
+    assert_eq!(serde_json::to_value(&proxies)?["proxies"]["node"]["providerName"], "B");
+    Ok(())
+}

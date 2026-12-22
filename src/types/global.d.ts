@@ -99,6 +99,7 @@ interface IProxyItem {
   now?: string
   hidden?: boolean
   icon?: string
+  providerName?: string
   provider?: string // 记录是否来自provider
   fixed?: string // 记录固定(优先)的节点
 }
@@ -420,6 +421,12 @@ interface GrpcOptions {
   'grpc-service-name'?: string
 }
 
+interface XHttpOptions {
+  path?: string
+  host?: string
+  mode?: string
+}
+
 interface RealityOptions {
   'public-key'?: string
   'short-id'?: string
@@ -434,7 +441,7 @@ type ClientFingerprint =
   | '360'
   | 'qq'
   | 'random'
-type NetworkType = 'ws' | 'http' | 'h2' | 'grpc' | 'tcp'
+type NetworkType = 'ws' | 'http' | 'h2' | 'grpc' | 'tcp' | 'xhttp'
 type CipherType =
   | 'none'
   | 'auto'
@@ -648,6 +655,8 @@ interface IProxyMasqueConfig extends IProxyBaseConfig {
 }
 // vless
 interface IProxyVlessConfig extends IProxyBaseConfig {
+  'xhttp-opts'?: XHttpOptions
+  encryption?: string
   name: string
   type: 'vless'
   server?: string

@@ -528,6 +528,7 @@
     },
     "dns": {
       "dialog": {
+        "confirmOverride": "This profile has its own DNS policies. Enable DNS overrides for this profile? Unspecified fields will keep their original values.",
         "title": "DNS Overwrite",
         "warning": "If you are not familiar with these settings, please do not modify them and keep DNS Overwrite enabled"
       },

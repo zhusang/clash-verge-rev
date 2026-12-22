@@ -184,7 +184,7 @@ const DEFAULT_DNS_CONFIG = {
 
 export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
   const { t } = useTranslation()
-  const { clash, mutateClash } = useClash()
+  const { mutateClash } = useClash()
   const themeMode = useThemeMode()
 
   const [open, setOpen] = useState(false)
@@ -527,48 +527,8 @@ export function DnsViewer({ ref }: { ref?: Ref<DialogRef> }) {
       // 保存配置
       await invoke('save_dns_config', { dnsConfig: config })
 
-      // 验证配置
-      const [isValid, errorMsg] = await invoke<[boolean, string]>(
-        'validate_dns_config',
-        {},
-      )
-
-      if (!isValid) {
-        let cleanErrorMsg = errorMsg
-
-        // 提取关键错误信息
-        if (errorMsg.includes('level=error')) {
-          const errorLines = errorMsg
-            .split('\n')
-            .filter(
-              (line) =>
-                line.includes('level=error') ||
-                line.includes('level=fatal') ||
-                line.includes('failed'),
-            )
-
-          if (errorLines.length > 0) {
-            cleanErrorMsg = errorLines
-              .map((line) => {
-                const msgMatch = line.match(/msg="([^"]+)"/)
-                return msgMatch ? msgMatch[1] : line
-              })
-              .join(', ')
-          }
-        }
-
-        showNotice.error(
-          'settings.modals.dns.messages.configError',
-          cleanErrorMsg,
-        )
-        return
-      }
-
-      // 如果DNS开关当前是打开的，则需要应用新的DNS配置
-      if (clash?.dns?.enable) {
-        await invoke('apply_dns_config', { apply: true })
-        mutateClash()
-      }
+      // The backend validates a temporary file and applies it only if this profile opted in.
+      await mutateClash()
 
       setOpen(false)
       showNotice.success('settings.modals.dns.messages.saved')

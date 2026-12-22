@@ -1,6 +1,6 @@
 [package]
 name = "clash-verge"
-version = "3.5.1"
+version = "3.5.2"
 description = "clash verge"
 authors = ["zzzgydi", "Tunglies", "wonfen", "MystiPanda"]
 license = "GPL-3.0-only"
@@ -18,7 +18,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
 verge-dev = ["clash_verge_logger/color"]
-tauri-dev = []
+tauri-dev = ["dep:tauri-plugin-devtools"]
 tokio-trace = ["console-subscriber"]
 clippy = ["tauri/test"]
 tracing = []
@@ -67,6 +67,7 @@ percent-encoding = "2.3.2"
 reqwest = { version = "0.13.2", features = [
   "json",
   "cookies",
+  "gzip",
   "rustls",
   "form",
 ] }
@@ -84,6 +85,7 @@ tauri-plugin-deep-link = "2.4.7"
 tauri-plugin-window-state = "2.4.1"
 zip = "9.9.0"
 flate2 = "1.1.9"
+thiserror = "2"
 sha2 = "0.10.9"
 reqwest_dav = "0.3.3"
 aes-gcm = { version = "0.10.3", features = ["std"] }
@@ -98,7 +100,8 @@ tokio-stream = "0.1.18"
 backon = { version = "1.6.0", features = ["tokio-sleep"] }
 tauri-plugin-http = "2.5.7"
 console-subscriber = { version = "0.5.0", optional = true }
-tauri-plugin-devtools = { version = "2.0.1" }
+# The plugin enables synchronous WebView evaluation via tauri/tracing.
+tauri-plugin-devtools = { version = "2.0.1", optional = true }
 # 使用仓库内固定快照，携带新版 Mihomo 响应兼容补丁；上游 revert 分支已不可用，
 # 不能改回 git 依赖，否则干净环境会因找不到分支而构建失败。
 tauri-plugin-mihomo = { path = "../vendor/tauri-plugin-mihomo" }
@@ -115,6 +118,10 @@ rusqlite = { version = "0.36", features = ["bundled"] }
 # Use the git repo until the next release after v2.0.0.
 dark-light = { git = "https://github.com/rust-dark-light/dark-light" }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# Subscribe to primary-service changes. Keep the existing proxy/DNS writer and rollback logic.
+macos_service_monitor = { package = "sysproxy", git = "https://github.com/clash-verge-rev/sysproxy-rs.git", rev = "2c9d0a538052aac6e44ad413156a6e848da262b9", default-features = false }
+
 [target.'cfg(unix)'.dependencies]
 # Unix uses the existing daemon and socket protocol until its own migration.
 legacy_service_ipc = { package = "clash_verge_service_ipc", version = "=2.2.0", git = "https://github.com/clash-verge-rev/clash-verge-service-ipc", rev = "62e0fe76279350303373e13cbdb6af32a04abe0f", features = ["client"] }
@@ -122,7 +129,6 @@ legacy_service_ipc = { package = "clash_verge_service_ipc", version = "=2.2.0", 
 [target.'cfg(windows)'.dependencies]
 clash_verge_service_ipc = { version = "=2.8.2", git = "https://github.com/clash-verge-rev/clash-verge-service-ipc.git", rev = "3e06ff153e9cb19ae20e0a61f861b371d3f7b2aa", default-features = false, features = ["client"] }
 hex = "0.4.3"
-thiserror = "2"
 
 deelevate = { workspace = true }
 # `runas` 会 WaitForSingleObject(INFINITE) 等待子进程结束，只适合服务安装器等

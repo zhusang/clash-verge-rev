@@ -11,12 +11,13 @@ import { HttpsProxyAgent } from 'https-proxy-agent'
 import fetch from 'node-fetch'
 import { extract } from 'tar'
 
+import { prepareStableCore } from './mihomo-stable.mjs'
 import { log_debug, log_error, log_info, log_success } from './utils.mjs'
 import { prepareWindowsService } from './windows-service.mjs'
 
 /**
  * Prebuild script with optimization features:
- * 1. Skip downloading mihomo core if it already exists (unless --force is used)
+ * 1. Verify the pinned stable core even if a previous version is cached
  * 2. Cache version information for 1 hour to avoid repeated version checks
  * 3. Use file hash to detect changes and skip unnecessary chmod/copy operations
  * 4. Use --force or -f flag to force re-download and update all resources
@@ -162,10 +163,6 @@ const META_ALPHA_VERSION_URL =
 const META_ALPHA_URL_PREFIX = `https://github.com/MetaCubeX/mihomo/releases/download/Prerelease-Alpha`
 let META_ALPHA_VERSION
 
-// 稳定版固定版本；--force 只重新下载，不跟随上游最新版本。
-const META_VERSION = 'v1.19.23'
-const META_URL_PREFIX = `https://github.com/MetaCubeX/mihomo/releases/download`
-
 const META_ALPHA_MAP = {
   'win32-x64': 'mihomo-windows-amd64-v2',
   'win32-ia32': 'mihomo-windows-386',
@@ -177,21 +174,7 @@ const META_ALPHA_MAP = {
   'linux-arm64': 'mihomo-linux-arm64',
   'linux-arm': 'mihomo-linux-armv7',
   'linux-riscv64': 'mihomo-linux-riscv64',
-  'linux-loong64': 'mihomo-linux-loong64',
-}
-
-const META_MAP = {
-  'win32-x64': 'mihomo-windows-amd64-v2',
-  'win32-ia32': 'mihomo-windows-386',
-  'win32-arm64': 'mihomo-windows-arm64',
-  'darwin-x64': 'mihomo-darwin-amd64-v2-go122',
-  'darwin-arm64': 'mihomo-darwin-arm64-go122',
-  'linux-x64': 'mihomo-linux-amd64-v2',
-  'linux-ia32': 'mihomo-linux-386',
-  'linux-arm64': 'mihomo-linux-arm64',
-  'linux-arm': 'mihomo-linux-armv7',
-  'linux-riscv64': 'mihomo-linux-riscv64',
-  'linux-loong64': 'mihomo-linux-loong64',
+  'linux-loong64': 'mihomo-linux-loong64-abi2',
 }
 
 // =======================
@@ -234,9 +217,6 @@ async function getLatestAlphaVersion() {
 // =======================
 // Validate availability
 // =======================
-if (!META_MAP[`${platform}-${arch}`]) {
-  throw new Error(`clash meta unsupported platform "${platform}-${arch}"`)
-}
 if (!META_ALPHA_MAP[`${platform}-${arch}`]) {
   throw new Error(`clash meta alpha unsupported platform "${platform}-${arch}"`)
 }
@@ -254,19 +234,6 @@ function clashMetaAlpha() {
     exeFile: `${name}${isWin ? '.exe' : ''}`,
     zipFile: `${name}-${META_ALPHA_VERSION}.${urlExt}`,
     downloadURL: `${META_ALPHA_URL_PREFIX}/${name}-${META_ALPHA_VERSION}.${urlExt}`,
-  }
-}
-
-function clashMeta() {
-  const name = META_MAP[`${platform}-${arch}`]
-  const isWin = platform === 'win32'
-  const urlExt = isWin ? 'zip' : 'gz'
-  return {
-    name: 'verge-mihomo',
-    targetFile: `verge-mihomo-${SIDECAR_HOST}${isWin ? '.exe' : ''}`,
-    exeFile: `${name}${isWin ? '.exe' : ''}`,
-    zipFile: `${name}-${META_VERSION}.${urlExt}`,
-    downloadURL: `${META_URL_PREFIX}/${META_VERSION}/${name}-${META_VERSION}.${urlExt}`,
   }
 }
 
@@ -578,12 +545,22 @@ const tasks = [
   {
     name: 'verge-mihomo-alpha',
     func: () =>
-      getLatestAlphaVersion().then(() => resolveSidecar(clashMetaAlpha())),
+      !FORCE &&
+      fs.existsSync(path.join(SIDECAR_DIR, clashMetaAlpha().targetFile))
+        ? Promise.resolve()
+        : getLatestAlphaVersion().then(() => resolveSidecar(clashMetaAlpha())),
     retry: 5,
   },
   {
     name: 'verge-mihomo',
-    func: () => resolveSidecar(clashMeta()),
+    func: () =>
+      prepareStableCore(
+        SIDECAR_DIR,
+        SIDECAR_HOST,
+        platform + '-' + arch,
+        downloadFile,
+        FORCE,
+      ),
     retry: 5,
   },
   { name: 'plugin', func: resolvePlugin, retry: 5, winOnly: true },

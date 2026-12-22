@@ -448,6 +448,14 @@ pub struct Groups {
 #[ts(export)]
 #[serde(rename_all = "camelCase")]
 pub struct Proxy {
+    #[ts(optional)]
+    #[serde(
+        rename(serialize = "providerName", deserialize = "provider-name"),
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub provider_name: Option<String>,
+
     // group type need
     #[ts(optional)]
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -501,7 +509,7 @@ pub struct Proxy {
     pub dialer_proxy: String,
 
     #[serde(rename(serialize = "routingMark", deserialize = "routing-mark"))]
-    pub routing_mark: i8,
+    pub routing_mark: i64,
 }
 
 #[derive(Debug, Serialize, Deserialize, TS, PartialEq, Eq)]

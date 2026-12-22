@@ -31,7 +31,7 @@ import { useLockFn } from 'ahooks'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useNavigate } from 'react-router'
-import { delayGroup, healthcheckProxyProvider } from 'tauri-plugin-mihomo-api'
+import { delayGroup } from 'tauri-plugin-mihomo-api'
 
 import { EnhancedCard } from '@/components/home/enhanced-card'
 import { useProfiles } from '@/hooks/use-profiles'
@@ -41,6 +41,7 @@ import { useAppData } from '@/providers/app-data-context'
 import delayManager from '@/services/delay'
 import { debugLog } from '@/utils/debug'
 import { resolveProxyExit } from '@/utils/proxy-exit'
+import { exitMember } from '@/utils/proxy-members'
 
 // 本地存储的键名
 const STORAGE_KEY_GROUP = 'clash-verge-selected-proxy-group'
@@ -252,9 +253,12 @@ export const CurrentProxyCard = () => {
   }, [verge?.default_latency_timeout])
 
   const exit = resolveProxyExit(state.selection.proxy, state.proxyData.records)
+  const currentProxy = exitMember(proxies, state.selection.group, exit) ?? null
   useEffect(() => {
-    latestProxyRecordRef.current = state.proxyData.records[exit.name] ?? null
-  }, [exit.name, state.proxyData.records])
+    latestProxyRecordRef.current = currentProxy
+  }, [currentProxy])
+  const selectedMembers =
+    proxies?.members?.[state.selection.group] ?? state.proxyData.records
 
   // 初始化选择的组
   useEffect(() => {
@@ -524,9 +528,6 @@ export const CurrentProxyCard = () => {
   }, [navigate])
 
   // 获取要显示的代理节点
-  const currentProxy = useMemo(() => {
-    return state.proxyData.records[exit.name] ?? null
-  }, [exit.name, state.proxyData.records])
 
   // 获取当前节点的延迟（增加非空校验）
   const currentDelay =
@@ -565,11 +566,12 @@ export const CurrentProxyCard = () => {
       debugLog(
         `[CurrentProxyCard] 自动检测当前节点延迟，组: ${groupName}, 节点: ${proxyName}`,
       )
-      if (proxyRecord.provider) {
-        await healthcheckProxyProvider(proxyRecord.provider)
-      } else {
-        await delayManager.checkDelay(proxyName, groupName, timeout)
-      }
+      await delayManager.checkDelay(
+        proxyName,
+        groupName,
+        timeout,
+        proxyRecord.provider,
+      )
     } catch (error) {
       console.error(
         `[CurrentProxyCard] 自动检测当前节点延迟失败，组: ${groupName}, 节点: ${proxyName}`,
@@ -631,12 +633,10 @@ export const CurrentProxyCard = () => {
   const renderProxyValue = (selected: string) => {
     const resolved = resolveProxyExit(selected, state.proxyData.records)
     if (!resolved.name) return '—'
-    if (!state.proxyData.records[resolved.name]) return resolved.name
+    const member = exitMember(proxies, state.selection.group, resolved)
+    if (!member) return resolved.name
 
-    const delayValue = delayManager.getDelayFix(
-      state.proxyData.records[resolved.name],
-      state.selection.group,
-    )
+    const delayValue = delayManager.getDelayFix(member, state.selection.group)
 
     return (
       <Box sx={{ display: 'flex', justifyContent: 'space-between' }}>
@@ -669,54 +669,13 @@ export const CurrentProxyCard = () => {
     const timeout = verge?.default_latency_timeout || 10000
 
     // 获取当前组的所有代理
-    const proxyNames: string[] = []
-    const providers: Set<string> = new Set()
-
-    if (isGlobalMode && proxies?.global) {
-      // 全局模式
-      const allProxies = proxies.global.all
-        .filter((p: any) => {
-          const name = typeof p === 'string' ? p : p.name
-          return name !== 'DIRECT' && name !== 'REJECT'
-        })
-        .map((p: any) => (typeof p === 'string' ? p : p.name))
-
-      allProxies.forEach((name: string) => {
-        const proxy = state.proxyData.records[name]
-        if (proxy?.provider) {
-          providers.add(proxy.provider)
-        } else {
-          proxyNames.push(name)
-        }
-      })
-    } else {
-      // 规则模式
-      const group = state.proxyData.groups.find((g) => g.name === groupName)
-      if (group) {
-        group.all.forEach((name: string) => {
-          const proxy = state.proxyData.records[name]
-          if (proxy?.provider) {
-            providers.add(proxy.provider)
-          } else {
-            proxyNames.push(name)
-          }
-        })
-      }
-    }
-
-    debugLog(
-      `[CurrentProxyCard] 找到代理数量: ${proxyNames.length}, 提供者数量: ${providers.size}`,
+    const group =
+      groupName === 'GLOBAL'
+        ? proxies?.global
+        : proxies?.groups?.find((g: IProxyGroupItem) => g.name === groupName)
+    const proxyNames = (group?.all ?? []).filter(
+      (p: IProxyItem) => !['DIRECT', 'REJECT'].includes(p.name),
     )
-
-    // 测试提供者的节点
-    if (providers.size > 0) {
-      debugLog(`[CurrentProxyCard] 开始测试提供者节点`)
-      await Promise.allSettled(
-        [...providers].map((p) => healthcheckProxyProvider(p)),
-      )
-    }
-
-    // 测试非提供者的节点
     if (proxyNames.length > 0) {
       const url = delayManager.getUrl(groupName)
       debugLog(`[CurrentProxyCard] 测试URL: ${url}, 超时: ${timeout}ms`)
@@ -770,8 +729,8 @@ export const CurrentProxyCard = () => {
         }
 
         list.sort((a, b) => {
-          const recordA = state.proxyData.records[a.name]
-          const recordB = state.proxyData.records[b.name]
+          const recordA = selectedMembers[a.name]
+          const recordB = selectedMembers[b.name]
 
           const [ar, av] = recordA
             ? categorizeDelay(
@@ -831,6 +790,7 @@ export const CurrentProxyCard = () => {
     sortType,
     delaySortRefresh,
     defaultLatencyTimeout,
+    selectedMembers,
   ])
 
   // 获取排序图标
@@ -1038,10 +998,9 @@ export const CurrentProxyCard = () => {
                 ? null
                 : proxyOptions.map((proxy) => {
                     const delayValue =
-                      state.proxyData.records[proxy.name] &&
-                      state.selection.group
+                      selectedMembers[proxy.name] && state.selection.group
                         ? delayManager.getDelayFix(
-                            state.proxyData.records[proxy.name],
+                            selectedMembers[proxy.name],
                             state.selection.group,
                           )
                         : -1

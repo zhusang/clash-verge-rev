@@ -4,6 +4,7 @@ import { getProxies, getProxyProviders } from 'tauri-plugin-mihomo-api'
 
 import { showNotice } from '@/services/notice-service'
 import { debugLog } from '@/utils/debug'
+import { createMemberLookup, supportedProvider } from '@/utils/proxy-members'
 
 export async function copyClashEnv() {
   return invoke<void>('copy_clash_env')
@@ -123,6 +124,7 @@ export async function calcuProxies(): Promise<{
   direct: IProxyItem
   groups: IProxyGroupItem[]
   records: Record<string, IProxyItem>
+  members: Record<string, Record<string, IProxyItem>>
   proxies: IProxyItem[]
 }> {
   const [proxyResponse, providerResponse] = await Promise.all([
@@ -131,19 +133,17 @@ export async function calcuProxies(): Promise<{
   ])
 
   const proxyRecord = proxyResponse.proxies
-  const providerRecord = providerResponse
-
-  // provider name map
-  const providerMap = Object.fromEntries(
-    Object.entries(providerRecord).flatMap(([provider, item]) =>
-      item!.proxies.map((p) => [p.name, { ...p, provider }]),
-    ),
+  const sources = Object.keys(providerResponse).length
+    ? await invoke<Record<string, string[]>>('get_proxy_sources')
+    : {}
+  const lookup = createMemberLookup(
+    proxyRecord as Record<string, IProxyItem>,
+    providerResponse,
+    sources,
   )
-
-  // compatible with proxy-providers
-  const generateItem = (name: string) => {
-    if (proxyRecord[name]) return proxyRecord[name]
-    if (providerMap[name]) return providerMap[name]
+  const generateItem = (group: string, name: string): IProxyItem => {
+    const match = lookup(group, name)
+    if (match) return match
     return {
       name,
       type: 'unknown',
@@ -164,7 +164,7 @@ export async function calcuProxies(): Promise<{
     if (each?.name !== 'GLOBAL' && each?.all) {
       acc.push({
         ...each,
-        all: each.all!.map((item) => generateItem(item)),
+        all: each.all!.map((item) => generateItem(each.name, item)),
       })
     }
 
@@ -178,7 +178,7 @@ export async function calcuProxies(): Promise<{
       if (proxyRecord[name]?.all) {
         acc.push({
           ...proxyRecord[name],
-          all: proxyRecord[name].all!.map((item) => generateItem(item)),
+          all: proxyRecord[name].all!.map((item) => generateItem(name, item)),
         })
       }
       return acc
@@ -200,10 +200,19 @@ export async function calcuProxies(): Promise<{
 
   const _global = {
     ...global,
-    all: global?.all?.map((item) => generateItem(item)) || [],
+    all: global?.all?.map((item) => generateItem('GLOBAL', item)) || [],
   }
 
+  const members = Object.fromEntries(
+    [...groups, _global].map((g) => [
+      g.name,
+      Object.fromEntries(g.all.map((p) => [p.name, p])),
+    ]),
+  )
+  if (global && _global.all.length && !groups.some((g) => !g.hidden))
+    groups = [_global as IProxyGroupItem]
   return {
+    members,
     global: _global as IProxyGroupItem,
     direct: direct as IProxyItem,
     groups,
@@ -217,10 +226,7 @@ export async function calcuProxyProviders() {
   return Object.fromEntries(
     Object.entries(providers.providers)
       .sort()
-      .filter(
-        ([_, item]) =>
-          item?.vehicleType === 'HTTP' || item?.vehicleType === 'File',
-      ),
+      .filter(([_, item]) => supportedProvider(item?.vehicleType)),
   )
 }
 

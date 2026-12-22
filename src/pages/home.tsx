@@ -38,12 +38,7 @@ import { MinimalHome } from '@/components/home/minimal-home-page'
 import { ProxyTunCard } from '@/components/home/proxy-tun-card'
 import { useProfiles } from '@/hooks/use-profiles'
 import { useVerge } from '@/hooks/use-verge'
-import {
-  enhanceProfiles,
-  importProfile,
-  patchProfilesConfig,
-  quickFix,
-} from '@/services/cmds'
+import { importProfile, patchProfilesConfig, quickFix } from '@/services/cmds'
 import { showNotice } from '@/services/notice-service'
 
 const LazyTestCard = lazy(() =>
@@ -243,16 +238,13 @@ const WelcomeDialog = ({ open, onDismiss }: WelcomeDialogProps) => {
       const newUid = await importProfile(url)
 
       // 2. 显式激活新订阅
-      if (newUid) {
-        await patchProfilesConfig({ current: newUid })
+      if (!newUid || !(await patchProfilesConfig({ current: newUid }))) {
+        await mutateProfiles()
+        throw new Error('订阅已保存，但启用失败，请检查配置')
       }
 
       // 3. 刷新界面
       await mutateProfiles()
-
-      // 4. 重载内核
-      await new Promise((r) => setTimeout(r, 300))
-      await enhanceProfiles()
 
       onDismiss()
     } catch (e: any) {

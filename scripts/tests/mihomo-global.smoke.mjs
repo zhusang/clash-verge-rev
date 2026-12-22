@@ -12,26 +12,26 @@ import test from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 import { resolveProxyExit } from '../../src/utils/proxy-exit.ts'
+import { createMemberLookup } from '../../src/utils/proxy-members.ts'
 
 const host = '127.0.0.1'
 
 async function responder(t, label) {
   const server = http.createServer((_req, res) => res.end(label))
-  server.on('connect', (_req, socket) => {
-    // Mihomo tunnels HTTP through the configured proxy via CONNECT.
+  // Parse tunneled requests as real HTTP, including HEAD probes with no body.
+  const tunnel = http.createServer((_req, res) => {
+    res.setHeader('Connection', 'close')
+    setTimeout(() => res.end(label), 12)
+  })
+  server.on('connect', (_req, socket, head) => {
     socket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
-    socket.once('data', () => {
-      socket.end(
-        'HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ' +
-          label.length +
-          '\r\n\r\n' +
-          label,
-      )
-    })
+    if (head.length) socket.unshift(head)
+    tunnel.emit('connection', socket)
   })
   server.listen(0, host)
   await once(server, 'listening')
   t.after(() => {
+    tunnel.closeAllConnections()
     server.closeAllConnections()
     server.close()
   })
@@ -71,6 +71,7 @@ test('real core GLOBAL response and displayed exit agree', {
   const dir = await mkdtemp(path.join(tmpdir(), 'dinovpn-core-test-'))
   const direct = await responder(t, 'DIRECT')
   const node = await responder(t, 'HK')
+  const other = await responder(t, 'Tokyo')
   const api = await responder(t, 'reserved')
   const proxy = await responder(t, 'reserved')
   const controller = host + ':' + api.address().port
@@ -86,11 +87,40 @@ test('real core GLOBAL response and displayed exit agree', {
     'log-level': 'silent',
     'geo-auto-update': false,
     tun: { enable: false },
-    dns: { enable: false },
+    dns: {
+      enable: true,
+      'enhanced-mode': 'redir-host',
+      'use-hosts': true,
+      nameserver: ['127.0.0.1:1'],
+    },
+    hosts: { 'dns-check.test': '127.0.0.1' },
     proxies: [
       { name: 'HK', type: 'http', server: host, port: node.address().port },
     ],
-    'proxy-groups': [{ name: 'Proxy', type: 'select', proxies: ['HK'] }],
+    'proxy-providers': Object.fromEntries(
+      [
+        ['A', node],
+        ['B', other],
+      ].map(([id, server]) => [
+        id,
+        {
+          type: 'inline',
+          payload: [
+            {
+              name: 'same',
+              type: 'http',
+              server: host,
+              port: server.address().port,
+            },
+          ],
+        },
+      ]),
+    ),
+    'proxy-groups': [
+      { name: 'Proxy', type: 'select', proxies: ['HK'] },
+      { name: 'first', type: 'select', use: ['A'] },
+      { name: 'second', type: 'select', use: ['B'] },
+    ],
     rules: ['MATCH,DIRECT'],
   }
   await writeFile(path.join(dir, 'config.yaml'), JSON.stringify(config))
@@ -132,6 +162,28 @@ test('real core GLOBAL response and displayed exit agree', {
     await sleep(100)
   }
   const destination = 'http://' + host + ':' + direct.address().port + '/test'
+  const { providers } = await (await call('/providers/proxies')).json()
+  const records = (await (await call('/proxies')).json()).proxies
+  const lookup = createMemberLookup(records, providers, {
+    first: ['A'],
+    second: ['B'],
+  })
+  for (const [group, source, result] of [
+    ['first', 'A', 'HK'],
+    ['second', 'B', 'Tokyo'],
+  ]) {
+    assert.equal(lookup(group, records[group].now).provider, source)
+    assert.ok((await call('/proxies/GLOBAL', 'PUT', { name: group })).ok)
+    assert.equal(await fetchThrough(port, destination), result)
+    const health = await call(
+      '/providers/proxies/' +
+        source +
+        '/same/healthcheck?timeout=2000&url=' +
+        encodeURIComponent(destination),
+    )
+    assert.ok(health.ok, source + ' healthcheck failed: ' + health.status)
+    assert.ok((await health.json()).delay > 0)
+  }
   for (const policy of ['DIRECT', 'Proxy', 'REJECT']) {
     assert.ok((await call('/proxies/GLOBAL', 'PUT', { name: policy })).ok)
     const { proxies } = await (await call('/proxies')).json()
@@ -148,5 +200,9 @@ test('real core GLOBAL response and displayed exit agree', {
   assert.ok((await call('/configs', 'PATCH', { mode: 'rule' })).ok)
   assert.equal((await (await call('/configs')).json()).mode, 'rule')
   assert.equal(await fetchThrough(port, destination), 'DIRECT')
+  assert.equal(
+    await fetchThrough(port, destination.replace(host, 'dns-check.test')),
+    'DIRECT',
+  )
   assert.ok(!(await call('/proxies/GLOBAL', 'PUT', { name: 'missing' })).ok)
 })

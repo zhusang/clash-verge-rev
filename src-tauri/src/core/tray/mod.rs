@@ -433,17 +433,22 @@ fn create_subcreate_proxy_menu_item(
     proxy_mode: &str,
     proxy_group_order_map: Option<HashMap<String, usize>>,
     proxy_nodes_data: Option<Proxies>,
+    provider_delays: HashMap<std::string::String, HashMap<std::string::String, u16>>,
 ) -> Vec<Submenu<Wry>> {
     let proxy_submenus: Vec<Submenu<Wry>> = {
         let mut submenus: Vec<(String, usize, Submenu<Wry>)> = Vec::new();
 
         // TODO: 应用启动时，内核还未启动完全，无法获取代理节点信息
         if let Some(proxy_nodes_data) = proxy_nodes_data {
+            let only_global = !proxy_nodes_data
+                .proxies
+                .iter()
+                .any(|(name, proxy)| name != "GLOBAL" && proxy.all.is_some() && !proxy.hidden.unwrap_or_default());
             for (group_name, group_data) in proxy_nodes_data.proxies.iter() {
                 // Filter groups based on mode and hidden flag
                 let should_show = match proxy_mode {
                     "global" => group_name == "GLOBAL",
-                    _ => group_name != "GLOBAL",
+                    _ => only_global || group_name != "GLOBAL",
                 } && !group_data.hidden.unwrap_or_default();
 
                 if !should_show {
@@ -467,11 +472,14 @@ fn create_subcreate_proxy_menu_item(
                         let delay_text = proxy_nodes_data
                             .proxies
                             .get(proxy_str)
+                            .filter(|node| node.provider_name.as_deref().is_none_or(str::is_empty))
                             .and_then(|h| h.history.last())
-                            .map(|h| match h.delay {
+                            .map(|h| h.delay)
+                            .or_else(|| provider_delays.get(group_name)?.get(proxy_str).copied())
+                            .map(|delay| match delay {
                                 0 => "-ms".into(),
                                 delay if delay >= 10000 => "-ms".into(),
-                                _ => format!("{}ms", h.delay),
+                                _ => format!("{delay}ms"),
                             })
                             .unwrap_or_else(|| "-ms".into());
 
@@ -578,6 +586,30 @@ async fn create_tray_menu(
     )
     .await
     .map_or(None, |res| res.ok());
+
+    let sources = cmd::get_proxy_sources().await;
+    let mut provider_delays = HashMap::new();
+    if sources.values().any(|sources| !sources.is_empty())
+        && let Ok(Ok(providers)) = tokio::time::timeout(
+            Duration::from_millis(1000),
+            handle::Handle::mihomo().await.get_proxy_providers(),
+        )
+        .await
+    {
+        for (group, names) in sources {
+            let mut delays = HashMap::new();
+            for name in names {
+                if let Some(provider) = providers.providers.get(&name) {
+                    for node in &provider.proxies {
+                        if let Some(history) = node.history.last() {
+                            delays.entry(node.name.clone()).or_insert(history.delay);
+                        }
+                    }
+                }
+            }
+            provider_delays.insert(group, delays);
+        }
+    }
 
     let runtime_proxy_groups_order = cmd::get_runtime_config()
         .await
@@ -700,8 +732,13 @@ async fn create_tray_menu(
         &profile_menu_items_refs,
     )?;
 
-    let proxy_sub_menus =
-        create_subcreate_proxy_menu_item(app_handle, current_proxy_mode, proxy_group_order_map, proxy_nodes_data);
+    let proxy_sub_menus = create_subcreate_proxy_menu_item(
+        app_handle,
+        current_proxy_mode,
+        proxy_group_order_map,
+        proxy_nodes_data,
+        provider_delays,
+    );
 
     let (proxies_menu, inline_proxy_items) = match tray_proxy_groups_display_mode {
         "default" => create_proxy_menu_item(app_handle, false, proxy_sub_menus, &texts.proxies)?,

@@ -908,6 +908,7 @@ export interface TranslationResources {
         }
         dns: {
           dialog: {
+            confirmOverride: string
             title: string
             warning: string
           }

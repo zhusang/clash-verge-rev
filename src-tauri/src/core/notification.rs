@@ -1,13 +1,15 @@
-use crate::utils::window_manager::WindowManager;
+use super::handle::Handle;
+use crate::{APP_HANDLE, utils::window_manager::WindowManager};
 use clash_verge_logging::{Type, logging};
 use serde_json::json;
 use smartstring::alias::String;
 
-use tauri::{Emitter as _, WebviewWindow};
+use tauri::Emitter as _;
 
 #[derive(Debug)]
 pub enum FrontendEvent<'a> {
     RefreshClash,
+    RefreshProxy,
     RefreshVerge,
     NoticeMessage { status: &'a str, message: String },
     ProfileChanged { current_profile_id: &'a String },
@@ -20,19 +22,10 @@ pub enum FrontendEvent<'a> {
 pub struct NotificationSystem {}
 
 impl NotificationSystem {
-    fn emit_to_window(window: &WebviewWindow, event: FrontendEvent) {
-        let (event_name, Ok(payload)) = Self::serialize_event(event) else {
-            return;
-        };
-
-        if let Err(e) = window.emit(event_name, payload) {
-            logging!(warn, Type::Frontend, "Event emit failed: {}", e);
-        }
-    }
-
     fn serialize_event(event: FrontendEvent) -> (&'static str, Result<serde_json::Value, serde_json::Error>) {
         match event {
             FrontendEvent::RefreshClash => ("verge://refresh-clash-config", Ok(json!("yes"))),
+            FrontendEvent::RefreshProxy => ("verge://refresh-proxy-config", Ok(serde_json::Value::Null)),
             FrontendEvent::RefreshVerge => ("verge://refresh-verge-config", Ok(json!("yes"))),
             FrontendEvent::NoticeMessage { status, message } => {
                 ("verge://notice-message", serde_json::to_value((status, message)))
@@ -45,8 +38,30 @@ impl NotificationSystem {
     }
 
     pub(crate) fn send_event(event: FrontendEvent) {
-        if let Some(window) = WindowManager::get_main_window() {
-            Self::emit_to_window(&window, event);
+        let Some(app) = APP_HANDLE.get() else {
+            return;
+        };
+        let (name, Ok(payload)) = Self::serialize_event(event) else {
+            return;
+        };
+
+        // Tauri holds the webview registry lock during emit. With tracing enabled,
+        // eval waits for the UI thread, which may itself need that lock for IPC.
+        // Queue both lookup and delivery, without retaining a window across teardown.
+        if let Err(err) = app.run_on_main_thread(move || {
+            if Handle::global().is_exiting() {
+                return;
+            }
+            if let Some(window) = WindowManager::get_main_window()
+                && let Err(err) = window.emit(name, payload)
+            {
+                logging!(warn, Type::Frontend, "Event emit failed ({name}): {err}");
+            }
+        }) {
+            logging!(warn, Type::Frontend, "Event dispatch failed ({name}): {err}");
         }
     }
 }
+
+#[cfg(all(test, windows, feature = "custom-protocol", not(feature = "clippy")))]
+mod windows_tests;

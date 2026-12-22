@@ -528,6 +528,7 @@
     },
     "dns": {
       "dialog": {
+        "confirmOverride": "Dieses Profil hat eigene DNS-Regeln. DNS für dieses Profil überschreiben? Nicht angegebene Felder behalten ihre Werte.",
         "title": "DNS-Überschreibung",
         "warning": "Wenn Sie sich nicht mit diesen Einstellungen auskennen, ändern Sie sie nicht und lassen Sie die DNS-Überschreibung aktiviert."
       },

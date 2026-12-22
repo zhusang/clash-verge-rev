@@ -49,6 +49,7 @@ import {
 import { showNotice } from '@/services/notice-service'
 import type { TranslationKey } from '@/types/generated/i18n-keys'
 import { resolveProxyExit } from '@/utils/proxy-exit'
+import { exitMember } from '@/utils/proxy-members'
 import { version } from '@root/package.json'
 
 interface Props {
@@ -157,7 +158,9 @@ export const MinimalHome = ({
   const groups = useMemo<IProxyGroupItem[]>(() => {
     const groups = (proxies?.groups as IProxyGroupItem[] | undefined) ?? []
     if (currentModeKey === 'global') {
-      return proxies?.global?.name ? [proxies.global, ...groups] : []
+      return proxies?.global?.name
+        ? [proxies.global, ...groups.filter((g) => g.name !== 'GLOBAL')]
+        : []
     }
     return groups
   }, [proxies, currentModeKey])
@@ -193,9 +196,9 @@ export const MinimalHome = ({
   )
   const activeProxyName = exit.name
 
-  // 延迟与节点信息取自 records（与 `CurrentProxyCard` 保持一致）
+  // 沿实际出口的所属组查找，避免读取同名的其他集合节点。
   const activeProxy = activeProxyName
-    ? proxies?.records?.[activeProxyName]
+    ? exitMember(proxies, activeGroupName, exit)
     : undefined
 
   // 用 reducer 承载延迟值：延迟来自 delayManager 的外部订阅，

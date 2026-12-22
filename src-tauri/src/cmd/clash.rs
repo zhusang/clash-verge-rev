@@ -114,57 +114,100 @@ pub async fn test_delay(url: String) -> CmdResult<u32> {
 
 /// 保存DNS配置到单独文件
 #[tauri::command]
-pub async fn save_dns_config(dns_config: Mapping) -> CmdResult {
-    use crate::utils::dirs;
-    use serde_yaml_ng;
-    use tokio::fs;
-
-    // 获取DNS配置文件路径
-    let dns_path = dirs::app_home_dir().stringify_err()?.join(constants::files::DNS_CONFIG);
-
-    // 保存DNS配置到文件
-    let yaml_str = serde_yaml_ng::to_string(&dns_config).stringify_err()?;
-    fs::write(&dns_path, yaml_str).await.stringify_err()?;
-    logging!(info, Type::Config, "DNS config saved to {dns_path:?}");
-
-    Ok(())
-}
-
-/// 应用或撤销DNS配置
-#[tauri::command]
-pub async fn apply_dns_config(apply: bool) -> CmdResult {
+pub async fn get_dns_override_state() -> CmdResult<crate::config::dns::DnsState> {
     let _settings = CONFIG_UPDATE_LOCK.lock().await;
-    if apply {
-        // 读取DNS配置文件
-        let dns_path = dirs::app_home_dir().stringify_err()?.join(constants::files::DNS_CONFIG);
+    crate::config::dns::current_state().await.stringify_err()
+}
 
-        if !dns_path.exists() {
-            logging!(warn, Type::Config, "DNS config file not found");
-            return Err("DNS config file not found".into());
-        }
+fn stage_dns(path: &std::path::Path, bytes: &[u8]) -> anyhow::Result<tempfile::NamedTempFile> {
+    use std::io::Write as _;
+    let mut file = tempfile::Builder::new().suffix(".yaml").tempfile_in(path)?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    Ok(file)
+}
 
-        let dns_yaml = fs::read_to_string(&dns_path).await.stringify_err_log(|e| {
-            logging!(error, Type::Config, "Failed to read DNS config: {e}");
-        })?;
-
-        // 解析DNS配置
-        serde_yaml_ng::from_str::<Mapping>(&dns_yaml).stringify_err_log(|e| {
-            logging!(error, Type::Config, "Failed to parse DNS config: {e}");
-        })?;
-    }
-
-    // enhance::apply_dns_settings merges the selected DNS file into the final TUN configuration.
-    CoreManager::global()
-        .update_settings(Default::default())
+#[tauri::command]
+pub async fn save_dns_config(dns_config: Mapping) -> CmdResult {
+    let _settings = CONFIG_UPDATE_LOCK.lock().await;
+    let dir = dirs::app_home_dir().stringify_err()?;
+    let path = dir.join(constants::files::DNS_CONFIG);
+    let normalized = crate::enhance::normalize_dns_patch(dns_config).stringify_err()?;
+    let text = serde_yaml_ng::to_string(&normalized).stringify_err()?;
+    let staged = stage_dns(&dir, text.as_bytes()).stringify_err()?;
+    let (valid, message) = CoreConfigValidator::validate_config_file(staged.path().to_str().unwrap_or_default(), None)
         .await
-        .stringify_err_log(|err| {
-            logging!(error, Type::Config, "Failed to apply DNS settings: {err:#}");
-        })?;
-    handle::Handle::refresh_clash();
+        .stringify_err()?;
+    if !valid {
+        return Err(message);
+    }
+    let state = crate::config::dns::current_state().await.stringify_err()?;
+    let backup = match fs::read(&path).await {
+        Ok(bytes) => Some(stage_dns(&dir, &bytes).stringify_err()?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.to_string().into()),
+    };
+    staged.persist(&path).stringify_err()?;
+    if state.enabled {
+        if let Err(err) = CoreManager::global().update_settings(Default::default()).await {
+            if let Some(previous) = backup {
+                previous.persist(&path).stringify_err()?;
+            } else {
+                fs::remove_file(&path).await.stringify_err()?;
+            }
+            return Err(err.to_string().into());
+        }
+        handle::Handle::refresh_clash();
+    }
     Ok(())
 }
 
-/// 检查DNS配置文件是否存在
+#[tauri::command]
+pub async fn apply_dns_config(apply: bool, uid: String, source: Option<String>) -> CmdResult {
+    use crate::config::dns::{ProfileDnsSettings, current_state};
+    let _settings = CONFIG_UPDATE_LOCK.lock().await;
+    let state = current_state().await.stringify_err()?;
+    if state.uid != uid || (apply && state.source != source) {
+        return Err("当前订阅或 DNS 策略已变更，请重新确认".into());
+    }
+    if apply {
+        let path = dirs::app_home_dir().stringify_err()?.join(constants::files::DNS_CONFIG);
+        let contents = fs::read_to_string(path).await.stringify_err_log(|_| {
+            logging!(warn, Type::Config, "无法读取 DNS 覆写文件");
+        })?;
+        let cfg = serde_yaml_ng::from_str(&contents).stringify_err()?;
+        crate::enhance::normalize_dns_patch(cfg).stringify_err()?;
+    }
+    let verge = Config::verge().await;
+    verge.edit_draft(|v| {
+        if uid.is_empty() {
+            v.enable_dns_settings = Some(apply);
+        } else {
+            v.profile_dns_settings.insert(
+                uid,
+                ProfileDnsSettings {
+                    enabled: apply,
+                    confirmation: source.filter(|_| apply),
+                },
+            );
+        }
+    });
+    let manager = CoreManager::global();
+    if let Err(err) = manager.update_settings(Default::default()).await {
+        verge.discard();
+        return Err(err.to_string().into());
+    }
+    if let Err(err) = verge.latest_arc().save_file().await {
+        verge.discard();
+        manager.update_settings(Default::default()).await.stringify_err()?;
+        return Err(err.to_string().into());
+    }
+    verge.apply();
+    handle::Handle::refresh_clash();
+    handle::Handle::refresh_verge();
+    Ok(())
+}
+
 #[tauri::command]
 pub fn check_dns_config_exists() -> CmdResult<bool> {
     use crate::utils::dirs;

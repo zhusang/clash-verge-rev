@@ -528,6 +528,7 @@
     },
     "dns": {
       "dialog": {
+        "confirmOverride": "Profil ini memiliki kebijakan DNS sendiri. Aktifkan penggantian DNS untuk profil ini? Kolom yang tidak diisi akan dipertahankan.",
         "title": "DNS Overwrite",
         "warning": "If you are not familiar with these settings, please do not modify them and keep DNS Overwrite enabled"
       },

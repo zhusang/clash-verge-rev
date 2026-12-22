@@ -528,6 +528,7 @@
     },
     "dns": {
       "dialog": {
+        "confirmOverride": "Бу профильнең үз DNS кагыйдәләре бар. Профиль өчен DNS алыштыруны кабызыргамы? Күрсәтелмәгән кырлар сакланачак.",
         "title": "DNS Overwrite",
         "warning": "If you are not familiar with these settings, please do not modify them and keep DNS Overwrite enabled"
       },

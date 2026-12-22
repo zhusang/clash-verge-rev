@@ -528,6 +528,7 @@
     },
     "dns": {
       "dialog": {
+        "confirmOverride": "لهذا الملف سياسات DNS خاصة به. هل تريد تفعيل تجاوز DNS لهذا الملف؟ ستبقى قيم الحقول غير المحددة كما هي.",
         "title": "DNS Overwrite",
         "warning": "If you are not familiar with these settings, please do not modify them and keep DNS Overwrite enabled"
       },

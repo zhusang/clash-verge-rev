@@ -17,12 +17,12 @@ use crate::{
 };
 use clash_verge_draft::SharedDraft;
 use clash_verge_logging::{Type, logging};
-use scopeguard::defer;
 use smartstring::alias::String;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-static CURRENT_SWITCHING_PROFILE: AtomicBool = AtomicBool::new(false);
+static SWITCH_QUEUE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static LATEST_SWITCH: AtomicU64 = AtomicU64::new(0);
 
 #[tauri::command]
 pub async fn get_profiles() -> CmdResult<SharedDraft<IProfiles>> {
@@ -259,15 +259,13 @@ async fn handle_success(current_value: Option<&String>) -> CmdResult<bool> {
 /// 修改profiles的配置
 #[tauri::command]
 pub async fn patch_profiles_config(profiles: IProfiles) -> CmdResult<bool> {
-    if CURRENT_SWITCHING_PROFILE
-        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        logging!(info, Type::Cmd, "当前正在切换配置，放弃请求");
+    // Tauri commands outlive the page. Finish the running transaction, then
+    // execute only the newest queued selection, including switching back to A.
+    let ticket = LATEST_SWITCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    let _queue = SWITCH_QUEUE.lock().await;
+    if ticket != LATEST_SWITCH.load(Ordering::Acquire) {
         return Ok(false);
     }
-
-    defer! { CURRENT_SWITCHING_PROFILE.store(false, Ordering::Release); }
     let target_profile = profiles.current.as_ref();
 
     logging!(info, Type::Cmd, "开始修改配置文件，目标profile: {:?}", target_profile);
@@ -285,6 +283,9 @@ pub async fn patch_profiles_config(profiles: IProfiles) -> CmdResult<bool> {
     }
     if let Err(e) = switch_profiles(&profiles).await {
         handle::Handle::notice_message("config_validate::error", e.to_string());
+        return Ok(false);
+    }
+    if ticket != LATEST_SWITCH.load(Ordering::Acquire) {
         return Ok(false);
     }
     handle_success(target_profile).await
@@ -376,6 +377,6 @@ pub async fn read_profile_file(index: String) -> CmdResult<String> {
 #[tauri::command]
 pub async fn get_next_update_time(uid: String) -> CmdResult<Option<i64>> {
     let timer = Timer::global();
-    let next_time = timer.get_next_update_time(&uid).await;
+    let next_time = timer.get_next_update_time(&uid);
     Ok(next_time)
 }

@@ -677,6 +677,24 @@ FunctionEnd
   ${EndIf}
 !macroend
 
+!macro StopInstalledMihomoCores
+  Push $R0
+  Push $R1
+  StrCpy $R0 "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+  ${IfNot} ${FileExists} "$R0"
+    StrCpy $R0 "$WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe"
+  ${EndIf}
+  ${If} ${FileExists} "$R0"
+    DetailPrint "Stopping residual Mihomo core processes in $INSTDIR..."
+    System::Call 'kernel32::SetEnvironmentVariable(t "DINOVPN_INSTDIR", t "$INSTDIR")'
+    nsExec::ExecToLog `"$R0" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$d = $$env:DINOVPN_INSTDIR; if ($$d) { $$targets = @([IO.Path]::GetFullPath((Join-Path $$d 'verge-mihomo.exe')), [IO.Path]::GetFullPath((Join-Path $$d 'verge-mihomo-alpha.exe'))); Get-Process -Name 'verge-mihomo','verge-mihomo-alpha' -ErrorAction SilentlyContinue | Where-Object { $$p = $$_.Path; $$p -and ($$targets -contains [IO.Path]::GetFullPath($$p)) } | ForEach-Object { Stop-Process -Id $$_.Id -Force -ErrorAction SilentlyContinue; try { $$_.WaitForExit(5000) | Out-Null } catch {} } }; exit 0"`
+    Pop $R1
+    Sleep 300
+  ${EndIf}
+  Pop $R1
+  Pop $R0
+!macroend
+
 Section EarlyChecks
   ; Abort silent installer if downgrades is disabled
   !if "${ALLOWDOWNGRADES}" == "false"
@@ -888,6 +906,7 @@ Section Install
     SimpleSC::StopService "clash_verge_service" 1 30
     Pop $0
   ${EndIf}
+  !insertmacro StopInstalledMihomoCores
 
   ; Ensure startup folders exist
   CreateDirectory "C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Startup"
@@ -1084,6 +1103,7 @@ Section Uninstall
     !insertmacro RemoveVergeService
     DeleteRegKey HKCU "Software\DinoVPN\Service"
   ${EndIf}
+  !insertmacro StopInstalledMihomoCores
 
   ; Remove cached window state files
   DetailPrint "Removing window-state.json / .window-state.json"

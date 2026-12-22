@@ -32,7 +32,6 @@ struct ConfigValues {
     enable_builtin: bool,
     socks_enabled: bool,
     http_enabled: bool,
-    enable_dns_settings: bool,
     #[cfg(not(target_os = "windows"))]
     redir_enabled: bool,
     #[cfg(target_os = "linux")]
@@ -104,17 +103,15 @@ async fn get_config_values() -> ConfigValues {
         ref enable_builtin_enhanced,
         ref verge_socks_enabled,
         ref verge_http_enabled,
-        ref enable_dns_settings,
         ..
     } = *verge_arc;
 
-    let (clash_core, enable_tun, enable_builtin, socks_enabled, http_enabled, enable_dns_settings) = (
+    let (clash_core, enable_tun, enable_builtin, socks_enabled, http_enabled) = (
         Some(verge_arc.get_valid_clash_core()),
         enable_tun_mode.unwrap_or(false),
         enable_builtin_enhanced.unwrap_or(true),
         verge_socks_enabled.unwrap_or(false),
         verge_http_enabled.unwrap_or(false),
-        enable_dns_settings.unwrap_or(false),
     );
 
     #[cfg(not(target_os = "windows"))]
@@ -133,7 +130,6 @@ async fn get_config_values() -> ConfigValues {
         enable_builtin,
         socks_enabled,
         http_enabled,
-        enable_dns_settings,
         #[cfg(not(target_os = "windows"))]
         redir_enabled,
         #[cfg(target_os = "linux")]
@@ -559,34 +555,72 @@ fn cleanup_proxy_groups(mut config: Mapping) -> Mapping {
     config
 }
 
-async fn apply_dns_settings(mut config: Mapping, enable_dns_settings: bool) -> Mapping {
-    if enable_dns_settings && let Ok(app_dir) = dirs::app_home_dir() {
-        let dns_path = app_dir.join(constants::files::DNS_CONFIG);
-
-        if dns_path.exists()
-            && let Ok(dns_yaml) = fs::read_to_string(&dns_path).await
-            && let Ok(dns_config) = serde_yaml_ng::from_str::<serde_yaml_ng::Mapping>(&dns_yaml)
-        {
-            if let Some(hosts_value) = dns_config.get("hosts")
-                && hosts_value.is_mapping()
-            {
-                config.insert("hosts".into(), hosts_value.clone());
-                logging!(info, Type::Core, "apply hosts configuration");
-            }
-
-            if let Some(dns_value) = dns_config.get("dns") {
-                if let Some(dns_mapping) = dns_value.as_mapping() {
-                    config.insert("dns".into(), dns_mapping.clone().into());
-                    logging!(info, Type::Core, "apply dns_config.yaml (dns section)");
+// An omitted field inherits the subscription value. Merge nested policies and hosts,
+// but replace explicit scalar and non-empty sequence values.
+fn merge_dns_values(target: &mut Mapping, patch: &Mapping) {
+    for (key, value) in patch {
+        match value {
+            Value::Null => continue,
+            Value::String(s) if s.trim().is_empty() => continue,
+            Value::Sequence(items) if items.is_empty() => continue,
+            Value::Mapping(values) => {
+                let mut inner = target.get(key).and_then(Value::as_mapping).cloned().unwrap_or_default();
+                merge_dns_values(&mut inner, values);
+                if !inner.is_empty() {
+                    target.insert(key.clone(), inner.into());
                 }
-            } else {
-                config.insert("dns".into(), dns_config.into());
-                logging!(info, Type::Core, "apply dns_config.yaml");
+            }
+            _ => {
+                target.insert(key.clone(), value.clone());
             }
         }
     }
+}
 
-    config
+pub(crate) fn normalize_dns_patch(mut fields: Mapping) -> anyhow::Result<Mapping> {
+    let mut patch = Mapping::new();
+    if let Some(hosts) = fields.remove("hosts") {
+        anyhow::ensure!(hosts.is_mapping(), "hosts 必须为映射");
+        patch.insert("hosts".into(), hosts);
+    }
+    let dns = if let Some(dns) = fields.remove("dns") {
+        anyhow::ensure!(dns.is_mapping(), "DNS 必须为映射");
+        dns
+    } else {
+        Value::Mapping(fields)
+    };
+    patch.insert("dns".into(), dns);
+    Ok(patch)
+}
+
+async fn apply_dns_settings(config: &mut Mapping) -> anyhow::Result<()> {
+    let path = dirs::app_home_dir()?.join(constants::files::DNS_CONFIG);
+    let contents = fs::read_to_string(path).await?;
+    let patch = normalize_dns_patch(serde_yaml_ng::from_str(&contents)?)?;
+    merge_dns_values(config, &patch);
+    Ok(())
+}
+
+#[test]
+fn partial_dns_override_keeps_policies_hosts_and_missing_fields() -> anyhow::Result<()> {
+    let mut base: Mapping = serde_yaml_ng::from_str(
+        "dns: {nameserver: [1.1.1.1], ipv6: true, nameserver-policy: {a: 127.0.0.1}}\nhosts: {a: 127.0.0.1}",
+    )?;
+    let patch = normalize_dns_patch(serde_yaml_ng::from_str(
+        "dns: {nameserver: [], ipv6: false, nameserver-policy: {b: 127.0.0.2}}\nhosts: {b: 127.0.0.2}",
+    )?)?;
+    merge_dns_values(&mut base, &patch);
+    assert_eq!(base["dns"]["nameserver"][0], "1.1.1.1");
+    assert_eq!(base["dns"]["nameserver-policy"]["a"], "127.0.0.1");
+    assert_eq!(base["dns"]["nameserver-policy"]["b"], "127.0.0.2");
+    assert_eq!(base["dns"]["ipv6"], false);
+    assert_eq!(base["hosts"]["a"], "127.0.0.1");
+    let hosts = normalize_dns_patch(serde_yaml_ng::from_str("hosts: {c: 127.0.0.3}")?)?;
+    merge_dns_values(&mut base, &hosts);
+    assert!(base["dns"].get("hosts").is_none());
+    assert_eq!(base["hosts"]["c"], "127.0.0.3");
+    assert!(normalize_dns_patch(serde_yaml_ng::from_str("dns: 1")?).is_err());
+    Ok(())
 }
 
 /// Enhance mode
@@ -601,7 +635,6 @@ pub async fn enhance() -> (Mapping, HashSet<String>, HashMap<String, ResultLog>)
         enable_builtin,
         socks_enabled,
         http_enabled,
-        enable_dns_settings,
         #[cfg(not(target_os = "windows"))]
         redir_enabled,
         #[cfg(target_os = "linux")]
@@ -611,6 +644,13 @@ pub async fn enhance() -> (Mapping, HashSet<String>, HashMap<String, ResultLog>)
     // collect profile items
     let profile = collect_profile_items().await;
     let config = profile.config;
+    let current = Config::profiles().await.latest_arc();
+    let uid = current.current.as_deref().unwrap_or_default();
+    let enable_dns_settings = Config::verge()
+        .await
+        .latest_arc()
+        .dns_state(uid, &config)
+        .is_ok_and(|state| state.enabled);
     let merge_item = profile.merge_item;
     let script_item = profile.script_item;
     let rules_item = profile.rules_item;
@@ -654,11 +694,11 @@ pub async fn enhance() -> (Mapping, HashSet<String>, HashMap<String, ResultLog>)
 
     config = cleanup_proxy_groups(config);
 
+    if enable_dns_settings && let Err(err) = apply_dns_settings(&mut config).await {
+        logging!(warn, Type::Config, "忽略不可用的 DNS 覆写文件: {err}");
+    }
     config = use_tun(config, enable_tun);
     config = use_sort(config);
-
-    // dns settings
-    config = apply_dns_settings(config, enable_dns_settings).await;
 
     let mut exists_keys_set = HashSet::new();
     exists_keys_set.extend(exists_keys);

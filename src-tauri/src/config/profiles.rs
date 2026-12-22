@@ -290,42 +290,6 @@ impl IProfiles {
 
     /// be used to update the remote item
     /// only patch `updated` `extra` `file_data`
-    pub async fn update_item(&mut self, uid: &String, item: &mut PrfItem) -> Result<()> {
-        let each = self
-            .items
-            .iter_mut()
-            .flatten()
-            .find(|i| i.uid.as_ref() == Some(uid))
-            .context("待更新订阅已被删除")?;
-        each.extra = item.extra;
-        each.updated = item.updated;
-        each.home = item.home.clone();
-        each.option = PrfOption::merge(each.option.as_ref(), item.option.as_ref());
-        let Some(data) = item.file_data.take() else {
-            return self.save_file().await;
-        };
-        let name = each.file.get_or_insert_with(|| format!("{uid}.yaml").into());
-        let path = dirs::profile_path(name)?;
-        let old = match fs::read(&path).await {
-            Ok(bytes) => Some(bytes),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-            Err(err) => return Err(err.into()),
-        };
-        let expected = old.as_ref().map_or(IndexRevision::Missing, |bytes| {
-            IndexRevision::Loaded(Sha256::digest(bytes).into())
-        });
-        let installed = replace_snapshot(&path, expected, data.as_bytes())?;
-        if let Err(err) = self.save_file().await {
-            if let Some(bytes) = old {
-                replace_snapshot(&path, installed, &bytes).context("保存订阅索引失败，原文件未能恢复")?;
-            } else if revision(&path)? == installed {
-                fs::remove_file(path).await?;
-            }
-            return Err(err);
-        }
-        Ok(())
-    }
-
     async fn validate_current_at(&self, root: &Path) -> Result<()> {
         if let Some(current) = &self.current {
             let item = self.get_item(current)?;
@@ -452,6 +416,7 @@ pub async fn profiles_append_item_with_filedata_safe(item: &PrfItem, file_data: 
 }
 
 pub async fn profiles_append_item_safe(item: &mut PrfItem) -> Result<()> {
+    let remote = item.itype.as_deref() == Some("remote");
     let _guard = PROFILE_WRITE_LOCK.lock().await;
     ensure_writable()?;
     Config::profiles()
@@ -461,7 +426,12 @@ pub async fn profiles_append_item_safe(item: &mut PrfItem) -> Result<()> {
             profiles.save_file().await?;
             Ok((profiles, ()))
         })
-        .await
+        .await?;
+    drop(_guard);
+    if remote {
+        crate::core::Timer::global().refresh().await?;
+    }
+    Ok(())
 }
 
 pub async fn profiles_patch_item_safe(index: &String, item: &PrfItem) -> Result<()> {
@@ -477,10 +447,51 @@ pub async fn profiles_patch_item_safe(index: &String, item: &PrfItem) -> Result<
 }
 
 async fn commit_profiles(next: IProfiles, reload: bool) -> Result<()> {
+    commit_with_download(next, reload, None).await
+}
+
+struct PendingFile {
+    path: std::path::PathBuf,
+    previous: Option<Vec<u8>>,
+    installed: IndexRevision,
+}
+
+impl PendingFile {
+    fn install(path: std::path::PathBuf, expected: IndexRevision, data: &[u8]) -> Result<Self> {
+        let previous = match std::fs::read(&path) {
+            Ok(bytes) => Some(bytes),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err.into()),
+        };
+        let installed = replace_snapshot(&path, expected, data)?;
+        Ok(Self {
+            path,
+            previous,
+            installed,
+        })
+    }
+
+    fn restore(pending: Option<Self>) -> Result<()> {
+        let Some(file) = pending else { return Ok(()) };
+        if let Some(bytes) = file.previous {
+            replace_snapshot(&file.path, file.installed, &bytes).context("无法恢复原订阅文件")?;
+        } else {
+            check_revision(&file.path, file.installed)?;
+            std::fs::remove_file(file.path)?;
+        }
+        Ok(())
+    }
+}
+
+async fn commit_with_download(next: IProfiles, reload: bool, download: Option<PendingFile>) -> Result<()> {
     use crate::core::{CoreManager, manager::ConfigUpdate};
     if reload {
         // Startup tolerates missing profiles. An explicit switch or deletion must not.
-        next.validate_current_at(&dirs::app_profiles_dir()?).await?;
+        let candidate = async { next.validate_current_at(&dirs::app_profiles_dir()?).await }.await;
+        if let Err(err) = candidate {
+            PendingFile::restore(download)?;
+            return Err(err);
+        }
     }
     let profiles = Config::profiles().await;
     profiles.edit_draft(|d| *d = next);
@@ -488,6 +499,7 @@ async fn commit_profiles(next: IProfiles, reload: bool) -> Result<()> {
     if reload && let Err(e) = manager.update_settings(ConfigUpdate::default()).await {
         profiles.discard();
         Config::runtime().await.discard();
+        PendingFile::restore(download)?;
         // A failed service reload may have already stopped the previous core.
         if matches!(
             *manager.get_running_mode(),
@@ -506,6 +518,7 @@ async fn commit_profiles(next: IProfiles, reload: bool) -> Result<()> {
     }
     if let Err(e) = profiles.latest_arc().save_file().await {
         profiles.discard();
+        PendingFile::restore(download)?;
         if reload && manager.update_settings(ConfigUpdate::default()).await.is_err() {
             bail!("保存订阅索引和恢复运行配置失败，原文件已保留，请重启应用");
         }
@@ -587,25 +600,32 @@ impl ProfileDownload {
         })
     }
 
-    pub async fn commit(&self, index: &String, item: &mut PrfItem) -> Result<bool> {
+    pub async fn commit(&self, index: &String, mut item: PrfItem, refresh: bool) -> Result<bool> {
+        let _settings = CONFIG_UPDATE_LOCK.lock().await;
         let _guard = PROFILE_WRITE_LOCK.lock().await;
         ensure_writable()?;
-        Config::profiles()
-            .await
-            .with_data_modify(|mut profiles| async move {
-                let current = profiles.get_item(index)?;
-                anyhow::ensure!(
-                    current.url.as_ref() == Some(&self.url)
-                        && current.file.as_ref() == Some(&self.file)
-                        && current.option == self.option,
-                    "订阅已修改，已丢弃过期的下载结果"
-                );
-                check_revision(&dirs::profile_path(&self.file)?, self.revision)?;
-                profiles.update_item(index, item).await?;
-                let active = profiles.is_current_profile_index(index);
-                Ok((profiles, active))
-            })
-            .await
+        let mut next = (*Config::profiles().await.data_arc()).clone();
+        let active = next.is_current_profile_index(index) && refresh;
+        let current = next
+            .items
+            .iter_mut()
+            .flatten()
+            .find(|p| p.uid.as_ref() == Some(index))
+            .context("待更新订阅已被删除")?;
+        anyhow::ensure!(
+            current.url.as_ref() == Some(&self.url)
+                && current.file.as_ref() == Some(&self.file)
+                && current.option == self.option,
+            "订阅已修改，已丢弃过期的下载结果"
+        );
+        current.extra = item.extra;
+        current.updated = item.updated;
+        current.home = item.home.take();
+        current.option = PrfOption::merge(current.option.as_ref(), item.option.as_ref());
+        let data = item.file_data.take().context("订阅下载内容为空")?;
+        let pending = PendingFile::install(dirs::profile_path(&self.file)?, self.revision, data.as_bytes())?;
+        commit_with_download(next, active, Some(pending)).await?;
+        Ok(active)
     }
 }
 
@@ -638,6 +658,24 @@ pub async fn record_global_choice(proxy: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_download_commit_restores_previous_file_and_respects_concurrent_edits() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("test.yaml");
+        let rollback = PendingFile::install(path.clone(), IndexRevision::Missing, b"new")?;
+        PendingFile::restore(Some(rollback))?;
+        assert!(!path.exists());
+        std::fs::write(&path, b"original")?;
+        let rollback = PendingFile::install(path.clone(), revision(&path)?, b"new")?;
+        PendingFile::restore(Some(rollback))?;
+        assert_eq!(std::fs::read(&path)?, b"original");
+        let rollback = PendingFile::install(path.clone(), revision(&path)?, b"new")?;
+        std::fs::write(&path, b"manual")?;
+        assert!(PendingFile::restore(Some(rollback)).is_err());
+        assert_eq!(std::fs::read(&path)?, b"manual");
+        Ok(())
+    }
 
     fn item(id: &str, kind: &str, file: &str) -> PrfItem {
         PrfItem {

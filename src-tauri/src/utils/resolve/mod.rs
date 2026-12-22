@@ -48,6 +48,8 @@ pub fn resolve_setup_sync() {
 }
 
 pub fn resolve_setup_async() {
+    #[cfg(target_os = "macos")]
+    crate::utils::macos_network::watch_primary_service();
     AsyncHandler::spawn(|| async {
         logging!(info, Type::ClashVergeRev, "Version: {}", env!("CARGO_PKG_VERSION"));
 

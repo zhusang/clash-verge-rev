@@ -1,6 +1,6 @@
 use crate::config::Config;
-use anyhow::Result;
-use base64::{Engine as _, engine::general_purpose};
+use anyhow::{Result, ensure};
+
 use reqwest::{
     Client, Proxy, StatusCode,
     header::{HeaderMap, HeaderValue, USER_AGENT},
@@ -150,22 +150,14 @@ impl NetworkManager {
         accept_invalid_certs: bool,
     ) -> Result<HttpResponse> {
         let mut parsed = Url::parse(url)?;
-        let mut extra_headers = HeaderMap::new();
-
-        if !parsed.username().is_empty()
-            && let Some(pass) = parsed.password()
-        {
-            let username = percent_encoding::percent_decode_str(parsed.username())
-                .decode_utf8_lossy()
-                .into_owned();
-            let password = percent_encoding::percent_decode_str(pass)
-                .decode_utf8_lossy()
-                .into_owned();
-            let auth_str = format!("{}:{}", username, password);
-            let encoded = general_purpose::STANDARD.encode(auth_str);
-            extra_headers.insert("Authorization", HeaderValue::from_str(&format!("Basic {}", encoded))?);
-        }
-
+        let credentials = (!parsed.username().is_empty() || parsed.password().is_some()).then(|| {
+            let decode = |value: &str| {
+                percent_encoding::percent_decode_str(value)
+                    .decode_utf8_lossy()
+                    .into_owned()
+            };
+            (decode(parsed.username()), decode(parsed.password().unwrap_or_default()))
+        });
         parsed.set_username("").ok();
         parsed.set_password(None).ok();
 
@@ -176,26 +168,90 @@ impl NetworkManager {
 
         let mut request_builder = client.get(parsed);
 
-        for (key, value) in extra_headers.iter() {
-            request_builder = request_builder.header(key, value);
+        if let Some((username, password)) = credentials {
+            request_builder = request_builder.basic_auth(username, Some(password));
+        }
+        let mut response = request_builder.send().await.map_err(reqwest::Error::without_url)?;
+        let status = response.status();
+        let headers = response.headers().clone();
+        if !status.is_success() {
+            return Ok(HttpResponse::new(status, headers, String::new()));
         }
 
-        let response = match request_builder.send().await {
-            Ok(resp) => resp,
-            Err(e) => {
-                return Err(e.without_url().into());
-            }
-        };
+        // Do not trust Content-Length. reqwest yields decompressed chunks for gzip.
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(reqwest::Error::without_url)? {
+            ensure!(chunk.len() <= MAX_PROFILE_BYTES - body.len(), ProfileTooLarge);
+            body.extend_from_slice(&chunk);
+        }
+        Ok(HttpResponse::new(
+            status,
+            headers,
+            std::string::String::from_utf8_lossy(&body).into_owned().into(),
+        ))
+    }
+}
 
-        let status = response.status();
-        let headers = response.headers().to_owned();
-        let body = match response.text().await {
-            Ok(text) => text.into(),
-            Err(e) => {
-                return Err(e.without_url().into());
-            }
-        };
+const MAX_PROFILE_BYTES: usize = 8 * 1024 * 1024;
 
-        Ok(HttpResponse::new(status, headers, body))
+#[derive(Debug, thiserror::Error)]
+#[error("订阅解压后超过 8 MiB 限制")]
+pub(crate) struct ProfileTooLarge;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read as _, Write as _};
+
+    async fn fetch_gzip(data: &[u8]) -> Result<HttpResponse> {
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gzip.write_all(data)?;
+        let body = gzip.finish()?;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let server = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            let (mut socket, _) = listener.accept()?;
+            socket.set_read_timeout(Some(Duration::from_secs(4)))?;
+            let mut req = [0; 4096];
+            let mut used = 0;
+            while used < req.len() {
+                let n = socket.read(&mut req[used..])?;
+                used += n;
+                if n == 0 || req[..used].windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let req = std::string::String::from_utf8_lossy(&req[..used]);
+            assert!(req.contains("Basic dXNlcjo="));
+            assert!(req.starts_with("GET /path HTTP/"));
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )?;
+            socket.write_all(&body)
+        });
+        let result = NetworkManager::new()
+            .get_with_interrupt(
+                &format!("http://us%65r:@{addr}/path"),
+                ProxyType::None,
+                Some(8),
+                None,
+                false,
+            )
+            .await;
+        server.await??;
+        result
+    }
+
+    #[tokio::test]
+    async fn compressed_subscription_with_empty_password_is_decoded_and_bounded() -> Result<()> {
+        assert_eq!(fetch_gzip(b"proxies: []").await?.text_with_charset()?, "proxies: []");
+        assert!(
+            fetch_gzip(&vec![b'a'; MAX_PROFILE_BYTES + 1])
+                .await
+                .is_err_and(|e| e.is::<ProfileTooLarge>())
+        );
+        Ok(())
     }
 }

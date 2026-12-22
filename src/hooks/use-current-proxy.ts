@@ -2,6 +2,7 @@ import { useMemo } from 'react'
 
 import { useAppData } from '@/providers/app-data-context'
 import { resolveProxyExit } from '@/utils/proxy-exit'
+import { exitMember } from '@/utils/proxy-members'
 
 // 定义代理组类型
 interface ProxyGroup {
@@ -42,7 +43,9 @@ export const useCurrentProxy = () => {
           primaryKeywords.some((keyword) =>
             group.name.toLowerCase().includes(keyword.toLowerCase()),
           ),
-        ) || groups.filter((g: ProxyGroup) => g.name !== 'GLOBAL')[0]
+        ) ??
+        groups.find((g: ProxyGroup) => g.name !== 'GLOBAL') ??
+        groups[0]
 
       if (primaryGroup) {
         primaryGroupName = primaryGroup.name
@@ -50,12 +53,13 @@ export const useCurrentProxy = () => {
       }
     }
 
-    currentName = resolveProxyExit(currentName, records).name
+    const exit = resolveProxyExit(currentName, records)
+    currentName = exit.name
     // 如果找不到当前节点，返回null
     if (!currentName) return { currentProxy: null, primaryGroupName }
 
     // 获取完整的节点信息
-    const currentProxy = records[currentName] || {
+    const currentProxy = exitMember(proxies, primaryGroupName, exit) || {
       name: currentName,
       type: 'Unknown',
       udp: false,

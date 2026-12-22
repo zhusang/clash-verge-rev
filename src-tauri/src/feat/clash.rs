@@ -120,31 +120,69 @@ async fn select_global_exit() -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) fn refresh_global_exit() {
+fn restorable_node<'a>(proxies: &Proxies, choice: &'a crate::config::PrfSelected) -> Option<(&'a str, &'a str)> {
+    let group = choice.name.as_deref()?;
+    let name = choice.now.as_deref()?;
+    let policy = proxies.proxies.get(group)?;
+    if group == "GLOBAL"
+        || policy.now.as_deref() == Some(name)
+        || !matches!(
+            policy.proxy_type,
+            ProxyType::Selector | ProxyType::Fallback | ProxyType::URLTest | ProxyType::LoadBalance
+        )
+        || !policy.all.as_ref()?.iter().any(|item| item == name)
+    {
+        return None;
+    }
+    Some((group, name))
+}
+
+async fn restore_current_selection(global_mode: bool) -> anyhow::Result<()> {
+    let profiles = Config::profiles().await.data_arc();
+    let selected = profiles
+        .current
+        .as_ref()
+        .and_then(|uid| profiles.get_item(uid).ok())
+        .and_then(|item| item.selected.as_deref())
+        .unwrap_or_default();
+    if selected.iter().any(|entry| entry.name.as_deref() != Some("GLOBAL")) {
+        let mihomo = handle::Handle::mihomo().await;
+        let proxies = mihomo.get_proxies().await?;
+        for (group, name) in selected.iter().filter_map(|choice| restorable_node(&proxies, choice)) {
+            if let Err(err) = mihomo.select_node_for_group(group, name).await {
+                logging!(warn, Type::Core, "无法恢复订阅节点选择: {err}");
+            }
+        }
+    }
+    if global_mode {
+        select_global_exit().await?;
+    }
+    Ok(())
+}
+
+pub(crate) fn refresh_profile_selection() {
     AsyncHandler::spawn(|| async {
         for _ in 0..12 {
-            {
+            let restored = {
                 let _settings = crate::config::CONFIG_UPDATE_LOCK.lock().await;
                 if handle::Handle::global().is_exiting() {
                     return;
                 }
                 let clash = Config::clash().await.data_arc();
-                if !clash
+                let global_mode = clash
                     .0
                     .get("mode")
                     .and_then(Value::as_str)
-                    .is_some_and(|m| m.eq_ignore_ascii_case("global"))
-                {
-                    return;
-                }
-                if select_global_exit().await.is_ok() {
-                    handle::Handle::refresh_clash();
-                    return;
-                }
+                    .is_some_and(|m| m.eq_ignore_ascii_case("global"));
+                restore_current_selection(global_mode).await.is_ok()
+            };
+            if restored {
+                handle::Handle::refresh_clash();
+                return;
             }
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
-        handle::Handle::notice_message("set_config::error", "无法确认全局代理出口，请检查 GLOBAL 选择");
+        handle::Handle::notice_message("set_config::error", "无法恢复订阅节点选择，请检查当前代理组");
     });
 }
 
@@ -301,6 +339,7 @@ mod tests {
             interface: Default::default(),
             dialer_proxy: Default::default(),
             routing_mark: 0,
+            provider_name: None,
         }
     }
 
@@ -324,6 +363,21 @@ mod tests {
                 .map(|p| (p.name.clone(), p))
                 .collect(),
         }
+    }
+
+    #[test]
+    fn only_restore_nodes_available_in_the_committed_profile() {
+        let data = proxies("DIRECT");
+        let mut choice = crate::config::PrfSelected {
+            name: Some("Proxy".into()),
+            now: Some("HK".into()),
+        };
+        assert_eq!(restorable_node(&data, &choice), Some(("Proxy", "HK")));
+        choice.now = Some("missing".into());
+        assert_eq!(restorable_node(&data, &choice), None);
+        choice.name = Some("GLOBAL".into());
+        choice.now = Some("Proxy".into());
+        assert_eq!(restorable_node(&data, &choice), None);
     }
 
     #[test]

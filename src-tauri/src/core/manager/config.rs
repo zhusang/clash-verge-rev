@@ -96,7 +96,13 @@ impl CoreManager {
             Config::runtime().await.discard();
             return Err(err);
         }
-        if let Err(err) = self.apply_config(update.restart).await {
+        let applied = self.apply_config(update.restart).await;
+        let reload_previous = applied.is_ok();
+        let result = match applied {
+            Ok(()) => Self::verify_tun(update.mode_change).await,
+            Err(e) => Err(e),
+        };
+        if let Err(err) = result {
             Config::runtime().await.discard();
             if let Err(save_err) = Config::generate_file(ConfigType::Run).await {
                 logging!(error, Type::Config, "恢复原运行配置文件失败: {save_err:#}");
@@ -114,12 +120,41 @@ impl CoreManager {
                     crate::core::sysopt::Sysopt::global().refresh_guard().await;
                 }
             }
+            if reload_previous && let Err(rollback) = self.apply_config(false).await {
+                anyhow::bail!("{err:#}，恢复原运行配置失败: {rollback:#}");
+            }
             return Err(err);
         }
         Config::runtime().await.apply();
-        crate::feat::refresh_global_exit();
+        crate::feat::refresh_profile_selection();
         logging!(info, Type::Core, "Configuration applied");
         Ok((true, String::new()))
+    }
+
+    async fn verify_tun(mode_change: bool) -> Result<()> {
+        use std::time::Duration;
+        let runtime = Config::runtime().await.latest_arc();
+        let Some(tun) = runtime.config.as_ref().and_then(|v| v.get("tun")) else {
+            return Ok(());
+        };
+        let expected = tun.get("enable").and_then(|v| v.as_bool()).unwrap_or(false);
+        if !mode_change && !expected {
+            return Ok(());
+        }
+        let mtu = tun.get("mtu").and_then(|v| v.as_u64());
+        let check = async {
+            loop {
+                if let Ok(config) = handle::Handle::mihomo().await.get_base_config().await
+                    && tun_matches(expected, mtu, config.tun.enable, config.tun.mtu)
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(4), check)
+            .await
+            .map_err(|_| anyhow::anyhow!("内核 TUN 状态与配置不一致，已取消本次更改"))
     }
 
     async fn apply_config(&self, restart: bool) -> Result<()> {
@@ -147,4 +182,22 @@ impl CoreManager {
         }
         self.restart_core_locked().await
     }
+}
+
+fn tun_matches(expected: bool, mtu: Option<u64>, enabled: bool, actual_mtu: Option<u32>) -> bool {
+    expected == enabled
+        && (!enabled
+            || match (mtu, actual_mtu) {
+                (Some(wanted), Some(actual)) if wanted > 0 && actual > 0 => wanted == u64::from(actual),
+                _ => true,
+            })
+}
+
+#[test]
+fn tun_acknowledgement_rejects_wrong_mode_and_explicit_mtu() {
+    assert!(!tun_matches(true, Some(1500), false, None));
+    assert!(!tun_matches(false, None, true, None));
+    assert!(!tun_matches(true, Some(1420), true, Some(1500)));
+    assert!(tun_matches(true, Some(1420), true, Some(1420)));
+    assert!(tun_matches(false, Some(1500), false, None));
 }

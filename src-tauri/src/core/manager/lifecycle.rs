@@ -35,7 +35,7 @@ impl CoreManager {
                 );
                 self.start_core_by_sidecar().await?;
                 self.after_core_process();
-                crate::feat::refresh_global_exit();
+                crate::feat::refresh_profile_selection();
                 return Ok(());
             }
             result
@@ -57,7 +57,7 @@ impl CoreManager {
             RunningMode::NotRunning | RunningMode::Sidecar => self.start_core_by_sidecar().await,
         };
         if started.is_ok() {
-            crate::feat::refresh_global_exit();
+            crate::feat::refresh_profile_selection();
         } else {
             self.set_running_mode(RunningMode::NotRunning);
         }

@@ -10,6 +10,7 @@ use crate::utils::dirs;
 use anyhow::{Context as _, Result, bail};
 use serde_yaml_ng::Mapping;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use sysproxy::{Autoproxy, Sysproxy};
 use tokio::sync::Mutex;
 
@@ -42,24 +43,108 @@ fn service_for_device<'a>(order: &'a str, device: &str) -> Option<&'a str> {
     None
 }
 
-async fn active_service() -> Result<String> {
+static MONITOR_ARMED: AtomicBool = AtomicBool::new(false);
+static PAUSE_REAPPLY: AtomicBool = AtomicBool::new(false);
+static NETWORK_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+#[cfg(target_os = "macos")]
+pub(crate) fn watch_primary_service() {
+    use macos_service_monitor::NetworkServiceMonitor;
+    static MONITOR: parking_lot::Mutex<Option<NetworkServiceMonitor>> = parking_lot::Mutex::new(None);
+    let mut guard = MONITOR.lock();
+    if guard.is_some() {
+        return;
+    }
+    match NetworkServiceMonitor::start(|| NETWORK_CHANGED.notify_one()) {
+        Ok(monitor) => {
+            *guard = Some(monitor);
+            MONITOR_ARMED.store(true, Ordering::Release);
+            tauri::async_runtime::spawn(reapply_on_network_change());
+        }
+        Err(err) => {
+            clash_verge_logging::logging!(warn, clash_verge_logging::Type::Network, "无法监听网络服务变化: {err}")
+        }
+    }
+}
+
+async fn reapply_on_network_change() {
+    use crate::{
+        config::{CONFIG_UPDATE_LOCK, Config},
+        core::{CoreManager, handle::Handle, manager::RunningMode, sysopt::Sysopt},
+    };
+    use tokio::time::{Duration, sleep, timeout};
+    loop {
+        NETWORK_CHANGED.notified().await;
+        // Coalesce bursts during wake, interface handoff, and route installation.
+        while timeout(Duration::from_millis(600), NETWORK_CHANGED.notified())
+            .await
+            .is_ok()
+        {}
+        while !crate::utils::resolve::is_resolve_done() && !Handle::global().is_exiting() {
+            sleep(Duration::from_millis(300)).await;
+        }
+        let _settings = CONFIG_UPDATE_LOCK.lock().await;
+        if Handle::global().is_exiting() {
+            return;
+        }
+        if PAUSE_REAPPLY.load(Ordering::Acquire)
+            || matches!(*CoreManager::global().get_running_mode(), RunningMode::NotRunning)
+        {
+            continue;
+        }
+        let verge = Config::verge().await.data_arc();
+        let dns = Config::runtime()
+            .await
+            .data_arc()
+            .config
+            .as_ref()
+            .is_some_and(needs_dns);
+        let result = if dns && verge.enable_tun_mode == Some(true) {
+            sync(None, Some(true)).await
+        } else if verge.enable_system_proxy == Some(true) {
+            Sysopt::global().update_sysproxy().await
+        } else {
+            continue;
+        };
+        if let Err(err) = result {
+            PAUSE_REAPPLY.store(true, Ordering::Release);
+            Handle::notice_message(
+                "set_config::error",
+                format!("网络切换后恢复设置失败，已暂停自动重试：{err:#}"),
+            );
+        }
+    }
+}
+
+async fn active_service() -> Result<Option<String>> {
     let order = command::read(&["-listnetworkserviceorder"]).await?;
     if let Ok(device) = command::default_interface().await
         && !device.starts_with("utun")
         && let Some(service) = service_for_device(&order, &device)
     {
-        return Ok(service.to_owned());
+        return Ok(Some(service.to_owned()));
     }
     // While TUN owns the default route, resolve the underlying active service.
-    command::network_info()
-        .await?
+    let info = command::network_info().await?;
+    let interfaces = info
         .lines()
-        .find_map(|line| line.trim().strip_prefix("Network interfaces:"))
+        .find_map(|line| line.trim().strip_prefix("Network interfaces:"));
+    if interfaces.is_none() && !info.contains("No network information available") {
+        bail!("无法识别 macOS 活动网络接口");
+    }
+    let devices: Vec<_> = interfaces
         .into_iter()
         .flat_map(str::split_whitespace)
         .filter(|device| !device.starts_with("utun"))
+        .collect();
+    if devices.is_empty() {
+        return Ok(None);
+    }
+    devices
+        .into_iter()
         .find_map(|device| service_for_device(&order, device))
         .map(str::to_owned)
+        .map(Some)
         .context("未找到活动网络接口对应的 macOS 网络服务")
 }
 
@@ -68,6 +153,9 @@ pub(crate) async fn sync(proxy: Option<&(Sysproxy, Autoproxy)>, public_dns: Opti
     let path = dirs::app_home_dir()?.join(".macos-dns.json");
     let result = Box::pin(sync_settings(&path, &mut previous, proxy, public_dns)).await;
     drop(previous);
+    if result.is_ok() {
+        PAUSE_REAPPLY.store(false, Ordering::Release);
+    }
     result
 }
 
@@ -79,9 +167,13 @@ async fn sync_settings(
 ) -> Result<()> {
     let enabling = proxy.is_some_and(|(sys, pac)| sys.enable || pac.enable);
     let active = if enabling || public_dns == Some(true) {
-        Some(active_service().await?)
+        match active_service().await? {
+            Some(active) => Some(active),
+            None if MONITOR_ARMED.load(Ordering::Acquire) => return Ok(()),
+            None => bail!("当前无可用网络，无法应用网络设置"),
+        }
     } else if proxy.is_some() {
-        active_service().await.ok()
+        active_service().await.ok().flatten()
     } else {
         None
     };
@@ -222,6 +314,28 @@ mod tests {
                 "tun: {{enable: {tun}}}\ndns: {{enable: {dns}, enhanced-mode: {mode}}}"
             ))?;
             assert_eq!(needs_dns(&config), expected);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn offline_tun_is_distinct_from_unknown_physical_service() -> Result<()> {
+        for (info, expected) in [
+            ("Network interfaces: utun0", Ok(None)),
+            ("Network interfaces: utun0 en4", Ok(Some("Ethernet"))),
+            ("Network interfaces: en99", Err(())),
+        ] {
+            let runner = Box::new(move |program: &str, args: &[&str]| {
+                let message = match (program, args[0]) {
+                    ("/sbin/route", _) => "interface: utun0",
+                    ("/usr/sbin/scutil", "--nwi") => info,
+                    (_, "-listnetworkserviceorder") => ORDER,
+                    _ => bail!("unexpected write"),
+                };
+                Ok(output(0, message))
+            });
+            let actual = MOCK_COMMAND.scope(runner, active_service()).await;
+            assert_eq!(actual.as_ref().map(|v| v.as_deref()).map_err(|_| ()), expected);
         }
         Ok(())
     }

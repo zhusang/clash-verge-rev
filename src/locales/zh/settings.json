@@ -528,6 +528,7 @@
     },
     "dns": {
       "dialog": {
+        "confirmOverride": "此订阅自带 DNS 解析策略。确定对该订阅启用 DNS 覆写吗？未填写的字段将保留原值。",
         "title": "DNS 覆写",
         "warning": "如果你不清楚这里的设置请不要修改，并保持 DNS 覆写开启"
       },

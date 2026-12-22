@@ -8,7 +8,6 @@ macro_rules! revise {
 }
 
 // if key not exists then append value
-#[allow(unused_macros)]
 macro_rules! append {
     ($map: expr, $key: expr, $val: expr) => {
         let ret_key = Value::String($key.into());
@@ -25,6 +24,7 @@ pub fn use_tun(mut config: Mapping, enable: bool) -> Mapping {
         val.as_mapping().cloned().unwrap_or_else(Mapping::new)
     });
 
+    append!(tun_val, "mtu", 1500);
     if enable {
         // 读取DNS配置
         let dns_key = Value::from("dns");
@@ -44,7 +44,7 @@ pub fn use_tun(mut config: Mapping, enable: bool) -> Mapping {
         // 只有当 enhanced-mode 是 fake-ip 或未设置时才修改 DNS 配置
         if current_mode == "fake-ip" || !dns_val.contains_key(Value::from("enhanced-mode")) {
             revise!(dns_val, "enable", true);
-            revise!(dns_val, "ipv6", ipv6_val);
+            append!(dns_val, "ipv6", ipv6_val);
 
             if !dns_val.contains_key(Value::from("enhanced-mode")) {
                 revise!(dns_val, "enhanced-mode", "fake-ip");
@@ -64,4 +64,23 @@ pub fn use_tun(mut config: Mapping, enable: bool) -> Mapping {
     revise!(config, "tun", tun_val);
 
     config
+}
+
+#[test]
+fn tun_sets_mtu_only_when_missing_and_keeps_dns_mode() -> anyhow::Result<()> {
+    assert_eq!(use_tun(Mapping::new(), true)["tun"]["mtu"], 1500);
+    let config = serde_yaml_ng::from_str(
+        "tun: {mtu: 1370, auto-route: false}\ndns: {enhanced-mode: redir-host, ipv6: false}\nipv6: true",
+    )?;
+    let config = use_tun(config, true);
+    assert_eq!(config["tun"]["mtu"], 1370);
+    assert_eq!(config["tun"]["enable"], true);
+    assert_eq!(config["tun"]["auto-route"], false);
+    assert_eq!(config["dns"]["enhanced-mode"], "redir-host");
+    assert_eq!(config["dns"]["ipv6"], false);
+    assert!(config["dns"].get("fake-ip-range").is_none());
+    let off = use_tun(config, false);
+    assert_eq!(off["tun"]["enable"], false);
+    assert_eq!(off["tun"]["mtu"], 1370);
+    Ok(())
 }

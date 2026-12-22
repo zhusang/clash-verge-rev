@@ -247,11 +247,7 @@ async fn setup_light_weight_timer() -> Result<()> {
 
     {
         let mut timer_map = Timer::global().timer_map.write();
-        let timer_task = crate::core::timer::TimerTask {
-            task_id,
-            interval_minutes: once_by_minutes,
-            last_run: chrono::Local::now().timestamp(),
-        };
+        let timer_task = crate::core::timer::TimerTask { task_id };
         timer_map.insert(LIGHT_WEIGHT_TASK_UID.into(), timer_task);
     }
 

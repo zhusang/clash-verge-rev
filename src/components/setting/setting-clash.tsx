@@ -1,14 +1,17 @@
 import { LanRounded, SettingsRounded } from '@mui/icons-material'
 import { MenuItem, Select, TextField, Typography } from '@mui/material'
+import { useQuery } from '@tanstack/react-query'
 import { invoke } from '@tauri-apps/api/core'
+import { confirm } from '@tauri-apps/plugin-dialog'
 import { useLockFn } from 'ahooks'
-import { useRef, useState } from 'react'
+import { useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { updateGeo } from 'tauri-plugin-mihomo-api'
 
 import { DialogRef, Switch, TooltipIcon } from '@/components/base'
 import { useClash } from '@/hooks/use-clash'
 import { useClashLog } from '@/hooks/use-clash-log'
+import { useProfiles } from '@/hooks/use-profiles'
 import { useVerge } from '@/hooks/use-verge'
 import { invoke_uwp_tool } from '@/services/cmds'
 import { showNotice } from '@/services/notice-service'
@@ -35,7 +38,8 @@ const SettingClash = ({ onError }: Props) => {
   const { t } = useTranslation()
 
   const { clash, version, mutateClash, patchClash } = useClash()
-  const { verge, patchVerge } = useVerge()
+  const { verge } = useVerge()
+  const { current } = useProfiles()
   const [, setClashLog] = useClashLog()
 
   const {
@@ -47,9 +51,13 @@ const SettingClash = ({ onError }: Props) => {
 
   const { verge_mixed_port } = verge ?? {}
 
-  // 独立跟踪DNS设置开关状态
-  const [dnsSettingsEnabled, setDnsSettingsEnabled] = useState(() => {
-    return verge?.enable_dns_settings ?? false
+  const dns = useQuery({
+    queryKey: ['dnsOverride', current?.uid, current?.updated],
+    queryFn: () =>
+      invoke<{ uid: string; enabled: boolean; source: string | null }>(
+        'get_dns_override_state',
+      ),
+    staleTime: 0,
   })
 
   const webRef = useRef<DialogRef>(null)
@@ -76,18 +84,28 @@ const SettingClash = ({ onError }: Props) => {
 
   // 实现DNS设置开关处理函数
   const handleDnsToggle = useLockFn(async (enable: boolean) => {
+    const state = dns.data
+    if (!state) return
     try {
-      setDnsSettingsEnabled(enable)
-      await patchVerge({ enable_dns_settings: enable })
-      await invoke('apply_dns_config', { apply: enable })
-      setTimeout(() => {
-        mutateClash()
-      }, 500)
+      if (
+        enable &&
+        state.source &&
+        !(await confirm(t('settings.modals.dns.dialog.confirmOverride'), {
+          title: t('settings.modals.dns.dialog.title'),
+          kind: 'warning',
+        }))
+      )
+        return
+      await invoke('apply_dns_config', {
+        apply: enable,
+        uid: state.uid,
+        source: state.source,
+      })
+      await mutateClash()
     } catch (err: any) {
-      setDnsSettingsEnabled(!enable)
       showNotice.error(err)
-      await patchVerge({ enable_dns_settings: !enable }).catch(() => {})
-      throw err
+    } finally {
+      await dns.refetch()
     }
   })
 
@@ -137,7 +155,8 @@ const SettingClash = ({ onError }: Props) => {
       >
         <Switch
           edge="end"
-          checked={dnsSettingsEnabled}
+          checked={dns.data?.enabled ?? false}
+          disabled={!dns.data}
           onChange={(_, checked) => handleDnsToggle(checked)}
         />
       </SettingItem>

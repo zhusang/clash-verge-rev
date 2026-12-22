@@ -106,6 +106,8 @@ pub struct IVerge {
 
     /// enable dns settings - this controls whether dns_config.yaml is applied
     pub enable_dns_settings: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub profile_dns_settings: std::collections::HashMap<String, super::dns::ProfileDnsSettings>,
 
     /// always use default bypass
     pub use_default_bypass: Option<bool>,
@@ -484,6 +486,7 @@ impl IVerge {
             enable_auto_light_weight_mode: Some(false),
             auto_light_weight_minutes: Some(10),
             enable_dns_settings: Some(false),
+            profile_dns_settings: Default::default(),
             home_cards: None,
             home_style: None,
             home_connection_mode: None,

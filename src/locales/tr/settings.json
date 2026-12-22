@@ -528,6 +528,7 @@
     },
     "dns": {
       "dialog": {
+        "confirmOverride": "Bu profilin kendi DNS ilkeleri var. Profil için DNS geçersiz kılma etkinleştirilsin mi? Belirtilmeyen alanlar korunur.",
         "title": "DNS Üzerine Yazma",
         "warning": "Bu ayarlarla ilgili bilginiz yoksa, lütfen bunları değiştirmeyin ve DNS Üzerine Yazma'yı etkin tutun"
       },

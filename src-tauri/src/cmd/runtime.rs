@@ -102,3 +102,57 @@ pub async fn update_proxy_chain_config_in_runtime(proxy_chain_config: Option<ser
     }
     Ok(())
 }
+
+/// Return only group membership metadata, never provider URLs or credentials.
+#[tauri::command]
+pub async fn get_proxy_sources() -> HashMap<std::string::String, Vec<std::string::String>> {
+    let runtime = Config::runtime().await.data_arc();
+    runtime.config.as_ref().map(proxy_sources).unwrap_or_default()
+}
+
+fn proxy_sources(config: &Mapping) -> HashMap<std::string::String, Vec<std::string::String>> {
+    let mut sources = HashMap::new();
+    let providers = config.get("proxy-providers").and_then(|v| v.as_mapping());
+    for group in config
+        .get("proxy-groups")
+        .and_then(|v| v.as_sequence())
+        .into_iter()
+        .flatten()
+    {
+        let Some(name) = group.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let mut names: Vec<_> = group
+            .get("use")
+            .and_then(|v| v.as_sequence())
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        if ["include-all", "include-all-providers"]
+            .iter()
+            .any(|key| group.get(*key).and_then(|v| v.as_bool()) == Some(true))
+            && let Some(available) = providers
+        {
+            for key in available.keys().filter_map(|k| k.as_str()) {
+                if !names.iter().any(|n| n == key) {
+                    names.push(key.to_owned());
+                }
+            }
+        }
+        sources.insert(name.to_owned(), names);
+    }
+    sources
+}
+
+#[test]
+fn provider_sources_are_group_scoped_and_ordered() -> anyhow::Result<()> {
+    let config = serde_yaml_ng::from_str::<Mapping>(
+        "proxy-providers: {A: {}, B: {}}\nproxy-groups: [{name: one, use: [B]}, {name: two, use: [A]}, {name: all, include-all-providers: true}]",
+    )?;
+    let sources = proxy_sources(&config);
+    assert_eq!(sources["one"], ["B"]);
+    assert_eq!(sources["two"], ["A"]);
+    assert_eq!(sources["all"], ["A", "B"]);
+    Ok(())
+}

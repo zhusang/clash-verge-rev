@@ -1,4 +1,8 @@
-import { delayProxyByName, type ProxyDelay } from 'tauri-plugin-mihomo-api'
+import {
+  delayProxyByName,
+  healthcheckNodeInProvider,
+  type ProxyDelay,
+} from 'tauri-plugin-mihomo-api'
 
 import { debugLog } from '@/utils/debug'
 
@@ -218,13 +222,11 @@ class DelayManager {
     return update ? update.delay : -1
   }
 
-  /// 暂时修复provider的节点延迟排序的问题
+  // 同一组的单节点测速结果优先于上次刷新时拿到的历史。
   getDelayFix(proxy: IProxyItem, group: string) {
-    if (!proxy.provider) {
-      const update = this.getDelayUpdate(proxy.name, group)
-      if (update && (update.delay >= 0 || update.delay === -2)) {
-        return update.delay
-      }
+    const update = this.getDelayUpdate(proxy.name, group)
+    if (update && (update.delay >= 0 || update.delay === -2)) {
+      return update.delay
     }
 
     // 添加 history 属性的安全检查
@@ -239,6 +241,7 @@ class DelayManager {
     name: string,
     group: string,
     timeout: number,
+    provider?: string,
   ): Promise<DelayUpdate> {
     debugLog(
       `[DelayManager] 开始测试延迟，代理: ${name}, 组: ${group}, 超时: ${timeout}ms`,
@@ -260,7 +263,9 @@ class DelayManager {
 
       // 使用Promise.race来实现超时控制
       const result = await Promise.race([
-        delayProxyByName(name, url, timeout),
+        provider
+          ? healthcheckNodeInProvider(provider, name, url, timeout)
+          : delayProxyByName(name, url, timeout),
         timeoutPromise,
       ])
 
@@ -287,7 +292,7 @@ class DelayManager {
   }
 
   async checkListDelay(
-    nameList: string[],
+    nameList: (string | IProxyItem)[],
     group: string,
     timeout: number,
     concurrency = 36,
@@ -295,17 +300,24 @@ class DelayManager {
     debugLog(
       `[DelayManager] 批量测试延迟开始，组: ${group}, 数量: ${nameList.length}, 并发数: ${concurrency}`,
     )
-    const names = nameList.filter(Boolean)
+    const names = nameList
+      .filter(Boolean)
+      .map((proxy) =>
+        typeof proxy === 'string'
+          ? { name: proxy, provider: undefined }
+          : proxy,
+      )
     // 设置正在延迟测试中
-    names.forEach((name) => this.setDelay(name, group, -2))
+    names.forEach(({ name }) => this.setDelay(name, group, -2))
 
     let index = 0
     const startTime = Date.now()
     const listener = this.groupListenerMap.get(group)
 
     const help = async (): Promise<void> => {
-      const currName = names[index++]
-      if (!currName) return
+      const proxy = names[index++]
+      if (!proxy) return
+      const currName = proxy.name
 
       try {
         // 确保API调用前状态为测试中
@@ -319,7 +331,7 @@ class DelayManager {
           )
         }
 
-        await this.checkDelay(currName, group, timeout)
+        await this.checkDelay(currName, group, timeout, proxy.provider)
         if (listener) {
           this.queueGroupNotification(group)
         }

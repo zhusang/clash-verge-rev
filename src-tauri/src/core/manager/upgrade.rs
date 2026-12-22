@@ -49,7 +49,7 @@ fn asset_prefix(os: &str, arch: &str, alpha: bool) -> Result<String> {
         (_, "x86", _) => "386",
         ("linux", "arm", _) => "armv7",
         ("linux", "riscv64", _) => "riscv64",
-        ("linux", "loongarch64", _) => "loong64",
+        ("linux", "loongarch64", _) => "loong64-abi2",
         _ => bail!("此架构暂不支持在线升级内核"),
     };
     Ok(format!("mihomo-{platform}-{cpu}-"))

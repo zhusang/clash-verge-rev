@@ -151,6 +151,35 @@ impl PrfOption {
     }
 }
 
+fn subscription_number(header: &str, key: &str) -> u64 {
+    let Some(raw) = help::parse_str::<std::string::String>(header, key) else {
+        return 0;
+    };
+    let raw = raw.trim();
+    let whole = match raw.split_once('.') {
+        Some((whole, fraction)) if fraction.bytes().all(|c| c.is_ascii_digit()) => whole,
+        _ => raw,
+    };
+    whole.parse().unwrap_or(0)
+}
+
+fn subscription_filename(header: &str) -> Option<std::string::String> {
+    let clean = |s: std::string::String| {
+        let name = s.trim().trim_matches('"').trim();
+        (!name.is_empty() && !name.chars().any(char::is_control)).then(|| name.to_owned())
+    };
+    help::parse_str::<std::string::String>(header, "filename*")
+        .and_then(|raw| {
+            let encoded = raw.trim_matches('"').splitn(3, '\'').last()?;
+            percent_encoding::percent_decode_str(encoded)
+                .decode_utf8()
+                .ok()
+                .map(|s| s.into_owned())
+        })
+        .and_then(clean)
+        .or_else(|| help::parse_str(header, "filename").and_then(clean))
+}
+
 impl PrfItem {
     /// From partial item
     /// must contain `itype`
@@ -259,10 +288,24 @@ impl PrfItem {
         desc: Option<&String>,
         option: Option<&PrfOption>,
     ) -> Result<Self> {
+        Self::download(url, name, desc, option, true).await
+    }
+
+    pub(crate) async fn fetch_update(url: &str, option: Option<&PrfOption>) -> Result<Self> {
+        Self::download(url, None, None, option, false).await
+    }
+
+    async fn download(
+        url: &str,
+        name: Option<&String>,
+        desc: Option<&String>,
+        option: Option<&PrfOption>,
+        create_extensions: bool,
+    ) -> Result<Self> {
         let with_proxy = option.is_some_and(|o| o.with_proxy.unwrap_or(false));
         let self_proxy = option.is_some_and(|o| o.self_proxy.unwrap_or(false));
         let accept_invalid_certs = option.is_some_and(|o| o.danger_accept_invalid_certs.unwrap_or(false));
-        let allow_auto_update = option.map(|o| o.allow_auto_update.unwrap_or(true));
+        let allow_auto_update = Some(option.and_then(|o| o.allow_auto_update).unwrap_or(true));
         let user_agent = option.and_then(|o| o.user_agent.clone());
         let update_interval = option.and_then(|o| o.update_interval);
         let timeout = option.and_then(|o| o.timeout_seconds).unwrap_or(20);
@@ -296,9 +339,19 @@ impl PrfItem {
         {
             Ok(r) => r,
             Err(e) => {
+                if e.is::<crate::utils::network::ProfileTooLarge>() {
+                    return Err(e);
+                }
                 tokio::time::sleep(Duration::from_millis(100)).await;
+                let tls_error = e.chain().any(|cause| {
+                    let msg = cause.to_string().to_ascii_lowercase();
+                    msg.contains("protocolversion")
+                        || msg.contains("protocol version")
+                        || msg.contains("incompatible") && msg.contains("tls")
+                });
                 let category = match e.downcast_ref::<reqwest::Error>() {
                     Some(err) if err.is_timeout() => "订阅请求超时",
+                    _ if tls_error => "订阅服务器 TLS 版本不兼容，请联系服务商升级 TLS",
                     Some(err) if err.is_connect() => "无法连接订阅服务器",
                     _ => "订阅下载失败，请检查网络和订阅地址",
                 };
@@ -325,10 +378,10 @@ impl PrfItem {
                 {
                     let sub_info = v.to_str().unwrap_or("");
                     extra = Some(PrfExtra {
-                        upload: help::parse_str(sub_info, "upload").unwrap_or(0),
-                        download: help::parse_str(sub_info, "download").unwrap_or(0),
-                        total: help::parse_str(sub_info, "total").unwrap_or(0),
-                        expire: help::parse_str(sub_info, "expire").unwrap_or(0),
+                        upload: subscription_number(sub_info, "upload"),
+                        download: subscription_number(sub_info, "download"),
+                        total: subscription_number(sub_info, "total"),
+                        expire: subscription_number(sub_info, "expire"),
                     });
                     break 'extra;
                 }
@@ -337,29 +390,11 @@ impl PrfItem {
         }
 
         // parse the Content-Disposition
-        let filename = match header.get("Content-Disposition") {
-            Some(value) => {
-                let filename = format!("{value:?}");
-                let filename = filename.trim_matches('"');
-                match help::parse_str::<String>(filename, "filename*") {
-                    Some(filename) => {
-                        let iter = percent_encoding::percent_decode(filename.as_bytes());
-                        let filename = iter.decode_utf8().unwrap_or_default();
-                        filename.split("''").last().map(|s| s.into())
-                    }
-                    None => match help::parse_str::<String>(filename, "filename") {
-                        Some(filename) => {
-                            let filename = filename.trim_matches('"');
-                            Some(filename.into())
-                        }
-                        None => None,
-                    },
-                }
-            }
-            None => {
-                Some(crate::utils::help::get_last_part_and_decode(url.as_str()).unwrap_or_else(|| "Remote File".into()))
-            }
-        };
+        let filename = header
+            .get("Content-Disposition")
+            .and_then(|value| std::str::from_utf8(value.as_bytes()).ok())
+            .and_then(subscription_filename)
+            .or_else(|| help::get_last_part_and_decode(url.as_str()).filter(|s| !s.trim().is_empty()));
         let update_interval = match update_interval {
             Some(val) => Some(val),
             None => match header.get("profile-update-interval") {
@@ -380,8 +415,10 @@ impl PrfItem {
         let uid = help::get_uid("R").into();
         let file = format!("{uid}.yaml").into();
         let name = name
-            .map(|s| s.to_owned())
-            .unwrap_or_else(|| filename.map(|s| s.into()).unwrap_or_else(|| "Remote File".into()));
+            .filter(|s| !s.trim().is_empty())
+            .cloned()
+            .or_else(|| filename.map(Into::into))
+            .unwrap_or_else(|| "Remote File".into());
         let data = resp
             .text_with_charset()
             .map_err(|_| anyhow::anyhow!("订阅响应编码错误"))?;
@@ -392,31 +429,33 @@ impl PrfItem {
         // check the data whether the valid yaml format
         let yaml = serde_yaml_ng::from_str::<Mapping>(data).map_err(|_| anyhow::anyhow!("订阅内容不是有效的 YAML"))?;
 
-        if !yaml.contains_key("proxies") && !yaml.contains_key("proxy-providers") {
+        if !yaml.get("proxies").is_some_and(|v| v.is_sequence())
+            && !yaml.get("proxy-providers").is_some_and(|v| v.is_mapping())
+        {
             bail!("profile does not contain `proxies` or `proxy-providers`");
         }
 
-        if merge.is_none() {
+        if create_extensions && merge.is_none() {
             let merge_item = &mut Self::from_merge(None)?;
             profiles::profiles_append_item_safe(merge_item).await?;
             merge = merge_item.uid.clone();
         }
-        if script.is_none() {
+        if create_extensions && script.is_none() {
             let script_item = &mut Self::from_script(None)?;
             profiles::profiles_append_item_safe(script_item).await?;
             script = script_item.uid.clone();
         }
-        if rules.is_none() {
+        if create_extensions && rules.is_none() {
             let rules_item = &mut Self::from_rules()?;
             profiles::profiles_append_item_safe(rules_item).await?;
             rules = rules_item.uid.clone();
         }
-        if proxies.is_none() {
+        if create_extensions && proxies.is_none() {
             let proxies_item = &mut Self::from_proxies()?;
             profiles::profiles_append_item_safe(proxies_item).await?;
             proxies = proxies_item.uid.clone();
         }
-        if groups.is_none() {
+        if create_extensions && groups.is_none() {
             let groups_item = &mut Self::from_groups()?;
             profiles::profiles_append_item_safe(groups_item).await?;
             groups = groups_item.uid.clone();
@@ -616,6 +655,26 @@ fn fix_dirty_url(input: &str) -> Result<Url> {
 #[cfg(test)]
 mod privacy_tests {
     use super::*;
+
+    #[test]
+    fn decimal_traffic_and_invalid_disposition_are_handled() {
+        assert_eq!(
+            subscription_number("download=9007199254740993.12;upload=3.9", "download"),
+            9007199254740993
+        );
+        for bad in ["-1", "NaN", "0.12a", "18446744073709551616"] {
+            assert_eq!(subscription_number(&format!("total={bad}"), "total"), 0);
+        }
+        assert_eq!(
+            subscription_filename("attachment; filename*=UTF-8''%FF; filename=backup").as_deref(),
+            Some("backup")
+        );
+        assert_eq!(
+            subscription_filename("attachment; filename*=UTF-8''%E8%8A%82%E7%82%B9").as_deref(),
+            Some("节点")
+        );
+        assert!(subscription_filename("attachment; filename*=UTF-8''").is_none());
+    }
 
     #[test]
     fn invalid_inputs_never_echo_subscription_secrets() {
