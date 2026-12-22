@@ -405,6 +405,7 @@ export const translationKeys = [
   'settings.sections.proxyControl.tooltips.tunMode',
   'settings.sections.proxyControl.tooltips.tunUnavailable',
   'settings.sections.proxyControl.actions.installService',
+  'settings.sections.proxyControl.actions.repairService',
   'settings.sections.proxyControl.actions.uninstallService',
   'settings.sections.proxyControl.fields.systemProxy',
   'settings.sections.proxyControl.fields.tunMode',

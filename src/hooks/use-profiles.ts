@@ -138,6 +138,8 @@ export const useProfiles = () => {
 
         const { type, name, now } = group
         const savedProxy = selectedMap[name]
+        // GLOBAL defaults are not explicit choices. Only persist manual selections.
+        if (name === 'GLOBAL' && savedProxy == null) continue
         const availableProxies = Array.isArray(group.all) ? group.all : []
 
         if (!selectableTypes.has(type)) {

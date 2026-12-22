@@ -117,6 +117,7 @@ impl CoreManager {
             return Err(err);
         }
         Config::runtime().await.apply();
+        crate::feat::refresh_global_exit();
         logging!(info, Type::Core, "Configuration applied");
         Ok((true, String::new()))
     }
@@ -124,6 +125,15 @@ impl CoreManager {
     async fn apply_config(&self, restart: bool) -> Result<()> {
         if !restart {
             let run_path = Config::generate_file(ConfigType::Run).await?;
+            #[cfg(windows)]
+            let run_path = if matches!(*self.get_running_mode(), super::RunningMode::Service) {
+                let Some(staged) = crate::core::service::stage_runtime(&run_path).await? else {
+                    return self.restart_core_locked().await;
+                };
+                staged
+            } else {
+                run_path
+            };
             let path = dirs::path_to_str(&run_path)?;
             let reload = handle::Handle::mihomo().await.reload_config(true, path).await;
             match reload {

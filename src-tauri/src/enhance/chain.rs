@@ -74,7 +74,7 @@ impl AsyncChainItemFrom for Option<ChainItem> {
         let itype = item.itype.as_ref()?.as_str();
         let file = item.file.clone()?;
         let uid = item.uid.clone().unwrap_or_else(|| "".into());
-        let path = dirs::app_profiles_dir().ok()?.join(file.as_str());
+        let path = dirs::profile_path(&file).ok()?;
 
         if !path.exists() {
             return None;

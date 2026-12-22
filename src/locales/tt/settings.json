@@ -48,6 +48,7 @@
       },
       "actions": {
         "installService": "Хезмәтне урнаштыру",
+        "repairService": "Хезмәтне төзәтү",
         "uninstallService": "Uninstall Service"
       },
       "fields": {

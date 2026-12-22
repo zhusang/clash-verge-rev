@@ -1,14 +1,13 @@
 use super::{PrfOption, prfitem::PrfItem};
-use crate::utils::{
-    dirs::{self, PathBufExec as _},
-    help,
-};
+use crate::config::{CONFIG_UPDATE_LOCK, Config, with_encryption};
+use crate::utils::{dirs, help};
 use anyhow::{Context as _, Result, bail};
 use clash_verge_logging::{Type, logging};
 use serde::{Deserialize, Serialize};
 use serde_yaml_ng::Mapping;
+use sha2::{Digest as _, Sha256};
 use smartstring::alias::String;
-use std::collections::HashSet;
+use std::{collections::HashSet, path::Path};
 use tokio::fs;
 
 /// Define the `profiles.yaml` schema
@@ -27,12 +26,56 @@ pub struct IProfilePreview<'a> {
     pub is_current: bool,
 }
 
-/// 清理结果
-#[derive(Debug, Clone)]
-pub struct CleanupResult {
-    pub total_files: usize,
-    pub deleted_files: usize,
-    pub failed_deletions: usize,
+// Take CONFIG_UPDATE_LOCK first when a mutation also changes the active runtime.
+pub(crate) static PROFILE_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IndexRevision {
+    Unreadable,
+    Missing,
+    Loaded([u8; 32]),
+}
+static REVISION: parking_lot::Mutex<IndexRevision> = parking_lot::Mutex::new(IndexRevision::Unreadable);
+
+pub(crate) fn index_writable() -> bool {
+    *REVISION.lock() != IndexRevision::Unreadable
+}
+
+fn revision(path: &Path) -> Result<IndexRevision> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(IndexRevision::Loaded(Sha256::digest(bytes).into())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(IndexRevision::Missing),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn check_revision(path: &Path, expected: IndexRevision) -> Result<()> {
+    anyhow::ensure!(
+        expected != IndexRevision::Unreadable && revision(path)? == expected,
+        "订阅索引不可读或已被其他程序更改，请先恢复或重新加载订阅"
+    );
+    Ok(())
+}
+
+fn ensure_writable() -> Result<()> {
+    check_revision(&dirs::profiles_path()?, *REVISION.lock())
+}
+
+fn replace_snapshot(path: &Path, expected: IndexRevision, bytes: &[u8]) -> Result<IndexRevision> {
+    use std::io::Write as _;
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().context("缺少索引目录")?)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    check_revision(path, expected)?;
+    tmp.persist(path)?;
+    Ok(IndexRevision::Loaded(Sha256::digest(bytes).into()))
+}
+
+fn extensions(item: &PrfItem) -> impl Iterator<Item = &String> {
+    item.option
+        .iter()
+        .flat_map(|o| [&o.merge, &o.script, &o.rules, &o.proxies, &o.groups])
+        .flatten()
 }
 
 macro_rules! patch {
@@ -44,40 +87,67 @@ macro_rules! patch {
 }
 
 impl IProfiles {
-    // Helper to find and remove an item by uid from the items vec, returning its file name (if any).
-    fn take_item_file_by_uid(items: &mut Vec<PrfItem>, target_uid: Option<&str>) -> Option<String> {
-        let index = items.iter().position(|item| item.uid.as_deref() == target_uid)?;
-        items.remove(index).file
+    async fn read_index(path: &Path) -> Result<(Self, IndexRevision)> {
+        let data = match fs::read(path).await {
+            Ok(data) => data,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Self::default(), IndexRevision::Missing)),
+            Err(e) => return Err(e.into()),
+        };
+        let mut profiles = with_encryption(|| async { serde_yaml_ng::from_slice::<Self>(&data) })
+            .await
+            .map_err(|_| anyhow::anyhow!("订阅索引格式无效"))?;
+        if profiles.current.is_none() && profiles.items.is_none() {
+            let mapping = serde_yaml_ng::from_slice::<Mapping>(&data)?;
+            anyhow::ensure!(
+                mapping.contains_key("items") || mapping.contains_key("current"),
+                "无法识别的订阅索引"
+            );
+        }
+        let mut ids = HashSet::new();
+        for item in profiles.items.get_or_insert_with(Vec::new) {
+            let uid = item.uid.get_or_insert_with(|| help::get_uid("d").into());
+            anyhow::ensure!(ids.insert(uid.clone()), "订阅索引包含重复标识");
+        }
+        anyhow::ensure!(
+            profiles.current.as_ref().is_none_or(|uid| ids.contains(uid)),
+            "当前订阅未在索引中找到"
+        );
+        Ok((profiles, IndexRevision::Loaded(Sha256::digest(&data).into())))
+    }
+
+    pub(crate) async fn validate_backup(path: &Path) -> Result<()> {
+        let (profiles, revision) = Self::read_index(path).await?;
+        anyhow::ensure!(matches!(revision, IndexRevision::Loaded(_)), "备份中缺少订阅索引");
+        for item in profiles.items.iter().flatten() {
+            if let Some(file) = &item.file {
+                let root = path.parent().context("缺少备份目录")?.join("profiles");
+                anyhow::ensure!(dirs::profile_path_in(&root, file)?.is_file(), "备份中缺少订阅文件");
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn load_index() -> Result<Self> {
+        let (profiles, rev) = Self::read_index(&dirs::profiles_path()?).await?;
+        *REVISION.lock() = rev;
+        Ok(profiles)
     }
 
     pub async fn new() -> Self {
-        let path = match dirs::profiles_path() {
-            Ok(p) => p,
-            Err(err) => {
-                logging!(error, Type::Config, "{err}");
-                return Self::default();
-            }
-        };
-
-        match help::read_yaml::<Self>(&path).await {
-            Ok(mut profiles) => {
-                let items = profiles.items.get_or_insert_with(Vec::new);
-                for item in items.iter_mut() {
-                    if item.uid.is_none() {
-                        item.uid = Some(help::get_uid("d").into());
-                    }
-                }
-                profiles
-            }
-            Err(err) => {
-                logging!(error, Type::Config, "{err}");
-                Self::default()
-            }
-        }
+        Self::load_index().await.unwrap_or_else(|_| {
+            *REVISION.lock() = IndexRevision::Unreadable;
+            logging!(error, Type::Config, "无法读取订阅索引，已禁止覆盖");
+            Self::default()
+        })
     }
 
+    // Callers hold PROFILE_WRITE_LOCK across the entire read/modify/save operation.
     pub async fn save_file(&self) -> Result<()> {
-        help::save_yaml(&dirs::profiles_path()?, self, Some("# Profiles Config for DinoVPN")).await
+        let yaml = with_encryption(|| async { serde_yaml_ng::to_string(self) }).await?;
+        let bytes = format!("# Profiles Config for DinoVPN\n\n{yaml}");
+        let mut rev = REVISION.lock();
+        *rev = replace_snapshot(&dirs::profiles_path()?, *rev, bytes.as_bytes())?;
+        Ok(())
     }
 
     /// 只修改current，valid和chain
@@ -131,6 +201,7 @@ impl IProfiles {
             bail!("the uid should not be null");
         }
 
+        anyhow::ensure!(!self.items.iter().flatten().any(|i| i.uid == *uid), "订阅标识已存在");
         // save the file data
         // move the field value after save
         if let Some(file_data) = item.file_data.take() {
@@ -142,11 +213,14 @@ impl IProfiles {
                 .file
                 .clone()
                 .ok_or_else(|| anyhow::anyhow!("file field is required when file_data is provided"))?;
-            let path = dirs::app_profiles_dir()?.join(file.as_str());
+            let path = dirs::profile_path(&file)?;
 
-            fs::write(&path, file_data.as_bytes())
-                .await
-                .with_context(|| format!("failed to write to file \"{file}\""))?;
+            // Restore the index entry for an existing global script without resetting its content.
+            if !matches!(uid.as_deref(), Some("Merge" | "Script")) || !path.try_exists()? {
+                use tokio::io::AsyncWriteExt as _;
+                let mut output = fs::OpenOptions::new().write(true).create_new(true).open(&path).await?;
+                output.write_all(file_data.as_bytes()).await?;
+            }
         }
 
         if self.current.is_none() && (item.itype == Some("remote".into()) || item.itype == Some("local".into())) {
@@ -217,94 +291,106 @@ impl IProfiles {
     /// be used to update the remote item
     /// only patch `updated` `extra` `file_data`
     pub async fn update_item(&mut self, uid: &String, item: &mut PrfItem) -> Result<()> {
-        if self.items.is_none() {
-            self.items = Some(vec![]);
-        }
-
-        // find the item
-        let _ = self.get_item(uid)?;
-
-        if let Some(items) = self.items.as_mut() {
-            let some_uid = Some(uid.clone());
-
-            for each in items.iter_mut() {
-                if each.uid == some_uid {
-                    each.extra = item.extra;
-                    each.updated = item.updated;
-                    each.home = item.home.to_owned();
-                    each.option = PrfOption::merge(each.option.as_ref(), item.option.as_ref());
-                    // save the file data
-                    // move the field value after save
-                    if let Some(file_data) = item.file_data.take() {
-                        let file = each.file.take();
-                        let file =
-                            file.unwrap_or_else(|| item.file.take().unwrap_or_else(|| format!("{}.yaml", &uid).into()));
-
-                        // the file must exists
-                        each.file = Some(file.clone());
-
-                        let path = dirs::app_profiles_dir()?.join(file.as_str());
-
-                        fs::write(&path, file_data.as_bytes())
-                            .await
-                            .with_context(|| format!("failed to write to file \"{file}\""))?;
-                    }
-
-                    break;
-                }
+        let each = self
+            .items
+            .iter_mut()
+            .flatten()
+            .find(|i| i.uid.as_ref() == Some(uid))
+            .context("待更新订阅已被删除")?;
+        each.extra = item.extra;
+        each.updated = item.updated;
+        each.home = item.home.clone();
+        each.option = PrfOption::merge(each.option.as_ref(), item.option.as_ref());
+        let Some(data) = item.file_data.take() else {
+            return self.save_file().await;
+        };
+        let name = each.file.get_or_insert_with(|| format!("{uid}.yaml").into());
+        let path = dirs::profile_path(name)?;
+        let old = match fs::read(&path).await {
+            Ok(bytes) => Some(bytes),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err.into()),
+        };
+        let expected = old.as_ref().map_or(IndexRevision::Missing, |bytes| {
+            IndexRevision::Loaded(Sha256::digest(bytes).into())
+        });
+        let installed = replace_snapshot(&path, expected, data.as_bytes())?;
+        if let Err(err) = self.save_file().await {
+            if let Some(bytes) = old {
+                replace_snapshot(&path, installed, &bytes).context("保存订阅索引失败，原文件未能恢复")?;
+            } else if revision(&path)? == installed {
+                fs::remove_file(path).await?;
             }
+            return Err(err);
         }
-
-        self.save_file().await
+        Ok(())
     }
 
-    /// delete item
-    /// if delete the current then return true
-    pub async fn delete_item(&mut self, uid: &String) -> Result<bool> {
-        let current = self.current.as_ref().unwrap_or(uid);
-        let current = current.clone();
-        let delete_uids = {
-            let item = self.get_item(uid)?;
-            let option = item.option.as_ref();
-            option.map_or(Vec::new(), |op| {
-                [
-                    op.merge.clone(),
-                    op.script.clone(),
-                    op.rules.clone(),
-                    op.proxies.clone(),
-                    op.groups.clone(),
-                ]
-                .into_iter()
-                .collect::<Vec<_>>()
-            })
-        };
-        let mut items = self.items.take().unwrap_or_default();
-
-        // remove the main item (if exists) and delete its file
-        if let Some(file) = Self::take_item_file_by_uid(&mut items, Some(uid.as_str())) {
-            let _ = dirs::app_profiles_dir()?.join(file.as_str()).remove_if_exists().await;
+    async fn validate_current_at(&self, root: &Path) -> Result<()> {
+        if let Some(current) = &self.current {
+            let item = self.get_item(current)?;
+            anyhow::ensure!(
+                matches!(item.itype.as_deref(), Some("local" | "remote")),
+                "无法切换到扩展文件"
+            );
+            let path = dirs::profile_path_in(root, item.file.as_deref().context("缺少订阅文件名")?)?;
+            let data = fs::read(path).await.context("无法读取候选订阅，已保留原文件")?;
+            serde_yaml_ng::from_slice::<Mapping>(&data)
+                .map_err(|_| anyhow::anyhow!("候选订阅格式错误，已保留原文件"))?;
         }
+        Ok(())
+    }
 
-        for delete_uid in delete_uids {
-            if let Some(file) = Self::take_item_file_by_uid(&mut items, delete_uid.as_deref()) {
-                let _ = dirs::app_profiles_dir()?.join(file.as_str()).remove_if_exists().await;
+    // Plan only. Never touch the disk until both the runtime and index commit.
+    fn plan_delete(&mut self, uid: &String) -> Result<(bool, Vec<String>)> {
+        let target = self.get_item(uid)?;
+        anyhow::ensure!(
+            matches!(target.itype.as_deref(), Some("remote" | "local")),
+            "不能直接删除扩展或全局配置"
+        );
+        let linked: HashSet<_> = extensions(target).cloned().collect();
+        let items = self.items.as_mut().context("缺少订阅列表")?;
+        let referenced: HashSet<_> = items
+            .iter()
+            .filter(|i| i.uid.as_ref() != Some(uid))
+            .flat_map(extensions)
+            .cloned()
+            .collect();
+        anyhow::ensure!(!referenced.contains(uid), "订阅仍被引用");
+        let mut files = Vec::new();
+        items.retain(|item| {
+            let Some(id) = &item.uid else { return true };
+            let owned_extension = matches!(
+                item.itype.as_deref(),
+                Some("script" | "merge" | "rules" | "groups" | "proxies")
+            ) && !matches!(id.as_str(), "Script" | "Merge")
+                && linked.contains(id)
+                && !referenced.contains(id);
+            if id != uid && !owned_extension {
+                return true;
             }
-        }
-
-        // delete the original uid
-        if current == *uid {
-            self.current = None;
-            for item in items.iter() {
-                if item.itype == Some("remote".into()) || item.itype == Some("local".into()) {
-                    self.current = item.uid.clone();
-                    break;
-                }
+            if let Some(name) = &item.file {
+                files.push(name.clone());
             }
+            false
+        });
+        files.retain(|file| {
+            !["Merge.yaml", "Script.js"]
+                .iter()
+                .any(|protected| file.eq_ignore_ascii_case(protected))
+                && !items
+                    .iter()
+                    .filter_map(|i| i.file.as_ref())
+                    .any(|other| other.to_lowercase() == file.to_lowercase())
+        });
+        let active = self.current.as_ref() == Some(uid);
+        if active {
+            self.current = items
+                .iter()
+                .find(|i| matches!(i.itype.as_deref(), Some("remote" | "local")))
+                .and_then(|i| i.uid.clone());
         }
-
-        self.items = Some(items);
-        self.save_file().await?;
-        Ok(current == *uid)
+        Ok((active, files))
     }
 
     /// 获取current指向的订阅内容
@@ -313,7 +399,7 @@ impl IProfiles {
             (Some(current), Some(items)) => {
                 if let Some(item) = items.iter().find(|e| e.uid.as_ref() == Some(current)) {
                     let file_path = match item.file.as_ref() {
-                        Some(file) => dirs::app_profiles_dir()?.join(file.as_str()),
+                        Some(file) => dirs::profile_path(&file)?,
                         None => bail!("failed to get the file field"),
                     };
                     return help::read_mapping(&file_path).await;
@@ -358,175 +444,7 @@ impl IProfiles {
         }
         None
     }
-
-    /// 以 app 中的 profile 列表为准，删除不再需要的文件
-    pub async fn cleanup_orphaned_files(&self) -> Result<()> {
-        let profiles_dir = dirs::app_profiles_dir()?;
-
-        if !profiles_dir.exists() {
-            return Ok(());
-        }
-
-        // 获取所有 active profile 的文件名集合
-        let active_files = self.get_all_active_files();
-
-        // 添加全局扩展配置文件到保护列表
-        let protected_files = self.get_protected_global_files();
-
-        // 扫描 profiles 目录下的所有文件
-        let mut total_files = 0;
-        let mut deleted_files = 0;
-        let mut failed_deletions = 0;
-
-        let mut dir_entries = tokio::fs::read_dir(&profiles_dir).await?;
-        while let Some(entry) = dir_entries.next_entry().await? {
-            let path = entry.path();
-
-            if !path.is_file() {
-                continue;
-            }
-
-            total_files += 1;
-
-            if let Some(file_name) = path.file_name().and_then(|n| n.to_str())
-                && Self::is_profile_file(file_name)
-            {
-                // 检查是否为全局扩展文件
-                if protected_files.contains(file_name) {
-                    logging!(debug, Type::Config, "保护全局扩展配置文件: {file_name}");
-                    continue;
-                }
-
-                // 检查是否为活跃文件
-                if !active_files.contains(file_name) {
-                    match path.to_path_buf().remove_if_exists().await {
-                        Ok(_) => {
-                            deleted_files += 1;
-                            logging!(debug, Type::Config, "已清理冗余文件: {file_name}");
-                        }
-                        Err(e) => {
-                            failed_deletions += 1;
-                            logging!(warn, Type::Config, "Warning: 清理文件失败: {file_name} - {e}");
-                        }
-                    }
-                }
-            }
-        }
-
-        let result = CleanupResult {
-            total_files,
-            deleted_files,
-            failed_deletions,
-        };
-
-        logging!(
-            info,
-            Type::Config,
-            "Profile 文件清理完成: 总文件数={}, 删除文件数={}, 失败数={}",
-            result.total_files,
-            result.deleted_files,
-            result.failed_deletions
-        );
-
-        Ok(())
-    }
-
-    /// 不删除全局扩展配置
-    fn get_protected_global_files(&self) -> HashSet<String> {
-        let mut protected_files = HashSet::new();
-
-        protected_files.insert("Merge.yaml".into());
-        protected_files.insert("Script.js".into());
-
-        protected_files
-    }
-
-    /// 获取所有 active profile 关联的文件名
-    fn get_all_active_files(&self) -> HashSet<&str> {
-        let mut active_files: HashSet<&str> = HashSet::new();
-
-        if let Some(items) = &self.items {
-            for item in items {
-                // 收集所有类型 profile 的文件
-                if let Some(file) = &item.file {
-                    active_files.insert(file);
-                }
-
-                // 对于主 profile 类型（remote/local），还需要收集其关联的扩展文件
-                if let Some(itype) = &item.itype
-                    && (itype == "remote" || itype == "local")
-                    && let Some(option) = &item.option
-                {
-                    // 收集关联的扩展文件
-                    if let Some(merge_uid) = &option.merge
-                        && let Ok(merge_item) = self.get_item(merge_uid)
-                        && let Some(file) = &merge_item.file
-                    {
-                        active_files.insert(file);
-                    }
-
-                    if let Some(script_uid) = &option.script
-                        && let Ok(script_item) = self.get_item(script_uid)
-                        && let Some(file) = &script_item.file
-                    {
-                        active_files.insert(file);
-                    }
-
-                    if let Some(rules_uid) = &option.rules
-                        && let Ok(rules_item) = self.get_item(rules_uid)
-                        && let Some(file) = &rules_item.file
-                    {
-                        active_files.insert(file);
-                    }
-
-                    if let Some(proxies_uid) = &option.proxies
-                        && let Ok(proxies_item) = self.get_item(proxies_uid)
-                        && let Some(file) = &proxies_item.file
-                    {
-                        active_files.insert(file);
-                    }
-
-                    if let Some(groups_uid) = &option.groups
-                        && let Ok(groups_item) = self.get_item(groups_uid)
-                        && let Some(file) = &groups_item.file
-                    {
-                        active_files.insert(file);
-                    }
-                }
-            }
-        }
-
-        active_files
-    }
-
-    /// 检查文件名是否符合 profile 文件的命名规则
-    fn is_profile_file(filename: &str) -> bool {
-        // 匹配各种 profile 文件格式
-        // R12345678.yaml (remote)
-        // L12345678.yaml (local)
-        // m12345678.yaml (merge)
-        // s12345678.js (script)
-        // r12345678.yaml (rules)
-        // p12345678.yaml (proxies)
-        // g12345678.yaml (groups)
-
-        let patterns = [
-            r"^[RL][a-zA-Z0-9]+\.yaml$",  // Remote/Local profiles
-            r"^m[a-zA-Z0-9]+\.yaml$",     // Merge files
-            r"^s[a-zA-Z0-9]+\.js$",       // Script files
-            r"^[rpg][a-zA-Z0-9]+\.yaml$", // Rules/Proxies/Groups files
-        ];
-
-        patterns.iter().any(|pattern| {
-            regex::Regex::new(pattern)
-                .map(|re| re.is_match(filename))
-                .unwrap_or(false)
-        })
-    }
 }
-
-// 特殊的Send-safe helper函数，完全避免跨await持有guard
-use crate::config::Config;
 
 pub async fn profiles_append_item_with_filedata_safe(item: &PrfItem, file_data: Option<String>) -> Result<()> {
     let item = &mut PrfItem::from(item, file_data).await?;
@@ -534,16 +452,21 @@ pub async fn profiles_append_item_with_filedata_safe(item: &PrfItem, file_data: 
 }
 
 pub async fn profiles_append_item_safe(item: &mut PrfItem) -> Result<()> {
+    let _guard = PROFILE_WRITE_LOCK.lock().await;
+    ensure_writable()?;
     Config::profiles()
         .await
         .with_data_modify(|mut profiles| async move {
             profiles.append_item(item).await?;
+            profiles.save_file().await?;
             Ok((profiles, ()))
         })
         .await
 }
 
 pub async fn profiles_patch_item_safe(index: &String, item: &PrfItem) -> Result<()> {
+    let _guard = PROFILE_WRITE_LOCK.lock().await;
+    ensure_writable()?;
     Config::profiles()
         .await
         .with_data_modify(|mut profiles| async move {
@@ -553,17 +476,82 @@ pub async fn profiles_patch_item_safe(index: &String, item: &PrfItem) -> Result<
         .await
 }
 
+async fn commit_profiles(next: IProfiles, reload: bool) -> Result<()> {
+    use crate::core::{CoreManager, manager::ConfigUpdate};
+    if reload {
+        // Startup tolerates missing profiles. An explicit switch or deletion must not.
+        next.validate_current_at(&dirs::app_profiles_dir()?).await?;
+    }
+    let profiles = Config::profiles().await;
+    profiles.edit_draft(|d| *d = next);
+    let manager = CoreManager::global();
+    if reload && let Err(e) = manager.update_settings(ConfigUpdate::default()).await {
+        profiles.discard();
+        Config::runtime().await.discard();
+        // A failed service reload may have already stopped the previous core.
+        if matches!(
+            *manager.get_running_mode(),
+            crate::core::manager::RunningMode::NotRunning
+        ) && !crate::core::handle::Handle::global().is_exiting()
+        {
+            manager
+                .update_settings(ConfigUpdate {
+                    restart: true,
+                    ..Default::default()
+                })
+                .await
+                .context("切换失败，原订阅文件已保留，但内核未能恢复")?;
+        }
+        return Err(e);
+    }
+    if let Err(e) = profiles.latest_arc().save_file().await {
+        profiles.discard();
+        if reload && manager.update_settings(ConfigUpdate::default()).await.is_err() {
+            bail!("保存订阅索引和恢复运行配置失败，原文件已保留，请重启应用");
+        }
+        return Err(e);
+    }
+    profiles.apply();
+    Ok(())
+}
+
+pub async fn switch_profiles(patch: &IProfiles) -> Result<()> {
+    let _settings = CONFIG_UPDATE_LOCK.lock().await;
+    let _guard = PROFILE_WRITE_LOCK.lock().await;
+    ensure_writable()?;
+    let mut next = (*Config::profiles().await.data_arc()).clone();
+    if let Some(uid) = &patch.current {
+        next.get_item(uid)?;
+    }
+    next.patch_config(patch);
+    commit_profiles(next, true).await
+}
+
 pub async fn profiles_delete_item_safe(index: &String) -> Result<bool> {
-    Config::profiles()
-        .await
-        .with_data_modify(|mut profiles| async move {
-            let deleted = profiles.delete_item(index).await?;
-            Ok((profiles, deleted))
-        })
-        .await
+    let _settings = CONFIG_UPDATE_LOCK.lock().await;
+    let _guard = PROFILE_WRITE_LOCK.lock().await;
+    ensure_writable()?;
+    let mut next = (*Config::profiles().await.data_arc()).clone();
+    let (active, files) = next.plan_delete(index)?;
+    commit_profiles(next, active).await?;
+    for file in files {
+        // If another process changed the index, retain leftovers for manual recovery.
+        if ensure_writable().is_err() {
+            break;
+        }
+        if let Ok(path) = dirs::profile_path(&file)
+            && let Err(e) = fs::remove_file(path).await
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            logging!(warn, Type::Config, "已保留无法移除的订阅文件");
+        }
+    }
+    Ok(active)
 }
 
 pub async fn profiles_reorder_safe(active_id: &String, over_id: &String) -> Result<()> {
+    let _guard = PROFILE_WRITE_LOCK.lock().await;
+    ensure_writable()?;
     Config::profiles()
         .await
         .with_data_modify(|mut profiles| async move {
@@ -574,21 +562,226 @@ pub async fn profiles_reorder_safe(active_id: &String, over_id: &String) -> Resu
 }
 
 pub async fn profiles_save_file_safe() -> Result<()> {
+    let _guard = PROFILE_WRITE_LOCK.lock().await;
+    ensure_writable()?;
+    Config::profiles().await.data_arc().save_file().await
+}
+
+/// A timer request can finish after a manual edit, deletion or a newer fetch.
+pub struct ProfileDownload {
+    file: String,
+    revision: IndexRevision,
+    url: String,
+    option: Option<PrfOption>,
+}
+
+impl ProfileDownload {
+    pub fn begin(item: &PrfItem, url: &String) -> Result<Self> {
+        let file = item.file.clone().context("订阅缺少文件名")?;
+        let path = dirs::profile_path(&file)?;
+        Ok(Self {
+            file,
+            revision: revision(&path)?,
+            url: url.clone(),
+            option: item.option.clone(),
+        })
+    }
+
+    pub async fn commit(&self, index: &String, item: &mut PrfItem) -> Result<bool> {
+        let _guard = PROFILE_WRITE_LOCK.lock().await;
+        ensure_writable()?;
+        Config::profiles()
+            .await
+            .with_data_modify(|mut profiles| async move {
+                let current = profiles.get_item(index)?;
+                anyhow::ensure!(
+                    current.url.as_ref() == Some(&self.url)
+                        && current.file.as_ref() == Some(&self.file)
+                        && current.option == self.option,
+                    "订阅已修改，已丢弃过期的下载结果"
+                );
+                check_revision(&dirs::profile_path(&self.file)?, self.revision)?;
+                profiles.update_item(index, item).await?;
+                let active = profiles.is_current_profile_index(index);
+                Ok((profiles, active))
+            })
+            .await
+    }
+}
+
+pub async fn record_global_choice(proxy: &str) -> Result<()> {
+    let _guard = PROFILE_WRITE_LOCK.lock().await;
+    ensure_writable()?;
     Config::profiles()
         .await
-        .with_data_modify(|profiles| async move {
-            profiles.save_file().await?;
+        .with_data_modify(|mut profiles| async move {
+            if let Some(uid) = &profiles.current
+                && let Some(item) = profiles
+                    .items
+                    .iter_mut()
+                    .flatten()
+                    .find(|i| i.uid.as_ref() == Some(uid))
+            {
+                let entries = item.selected.get_or_insert_with(Vec::new);
+                entries.retain(|entry| entry.name.as_deref() != Some("GLOBAL"));
+                entries.push(super::PrfSelected {
+                    name: Some("GLOBAL".into()),
+                    now: Some(proxy.into()),
+                });
+                profiles.save_file().await?;
+            }
             Ok((profiles, ()))
         })
         .await
 }
 
-pub async fn profiles_draft_update_item_safe(index: &String, item: &mut PrfItem) -> Result<()> {
-    Config::profiles()
-        .await
-        .with_data_modify(|mut profiles| async move {
-            profiles.update_item(index, item).await?;
-            Ok((profiles, ()))
-        })
-        .await
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(id: &str, kind: &str, file: &str) -> PrfItem {
+        PrfItem {
+            uid: Some(id.into()),
+            itype: Some(kind.into()),
+            file: Some(file.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn deletion_preserves_shared_and_global_files_and_picks_next_profile() -> Result<()> {
+        let mut a = item("a", "remote", "a.yaml");
+        a.option = Some(PrfOption {
+            script: Some("shared".into()),
+            merge: Some("Merge".into()),
+            rules: Some("rules".into()),
+            groups: Some("b".into()),
+            ..Default::default()
+        });
+        let mut b = item("b", "local", "b.yaml");
+        b.option = Some(PrfOption {
+            script: Some("shared".into()),
+            ..Default::default()
+        });
+        let mut config = IProfiles {
+            current: Some("a".into()),
+            items: Some(vec![
+                a,
+                b,
+                item("shared", "script", "s.js"),
+                item("Merge", "merge", "Merge.yaml"),
+                item("rules", "rules", "rules.yaml"),
+                item("alias", "rules", "RULES.yaml"),
+            ]),
+        };
+        let (active, files) = config.plan_delete(&"a".into())?;
+        assert!(active);
+        assert_eq!(config.current.as_deref(), Some("b"));
+        assert!(config.get_item("shared").is_ok());
+        assert!(config.get_item("Merge").is_ok());
+        assert!(config.get_item("rules").is_err());
+        assert_eq!(files, vec![String::from("a.yaml")]);
+        assert!(config.plan_delete(&"Merge".into()).is_err());
+        assert!(config.plan_delete(&"gone".into()).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_or_changed_index_cannot_erase_existing_data() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("profiles.yaml");
+        let profile = root.path().join("a.yaml");
+        fs::write(&profile, "original").await?;
+        fs::write(&path, "items: [invalid").await?;
+        assert!(IProfiles::read_index(&path).await.is_err());
+        assert!(replace_snapshot(&path, IndexRevision::Unreadable, b"new").is_err());
+        assert_eq!(fs::read_to_string(&path).await?, "items: [invalid");
+        fs::write(&path, "current: a\nitems:\n  - {uid: a, type: remote, file: a.yaml}").await?;
+        let (mut next, rev) = IProfiles::read_index(&path).await?;
+        let (_, files) = next.plan_delete(&"a".into())?;
+        assert_eq!(files.len(), 1);
+        assert!(next.current.is_none());
+        fs::write(&path, "items: []").await?;
+        assert!(replace_snapshot(&path, rev, b"stale").is_err());
+        assert_eq!(fs::read_to_string(&path).await?, "items: []");
+        assert_eq!(fs::read_to_string(profile).await?, "original");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_replacement_does_not_delete_active_profile() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let active = root.path().join("a.yaml");
+        fs::write(&active, "proxies: []").await?;
+        let original = IProfiles {
+            current: Some("a".into()),
+            items: Some(vec![item("a", "local", "a.yaml"), item("b", "remote", "b.yaml")]),
+        };
+        let mut next = original.clone();
+        let (reload, _) = next.plan_delete(&"a".into())?;
+        assert!(reload);
+        assert!(next.validate_current_at(root.path()).await.is_err());
+        fs::write(root.path().join("b.yaml"), "broken: [").await?;
+        assert!(next.validate_current_at(root.path()).await.is_err());
+        assert_eq!(original.current.as_deref(), Some("a"));
+        assert_eq!(fs::read_to_string(&active).await?, "proxies: []");
+        Ok(())
+    }
+
+    #[test]
+    fn index_publishes_complete_snapshots() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("profiles.yaml");
+        let revision = replace_snapshot(&path, IndexRevision::Missing, b"items: []")?;
+        replace_snapshot(&path, revision, b"current: a")?;
+        assert_eq!(std::fs::read_to_string(path)?, "current: a");
+        assert_eq!(root.path().read_dir()?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn profile_filenames_are_single_regular_files() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        for name in [
+            "",
+            "..",
+            "../a.yaml",
+            r"..\a.yaml",
+            r"C:\a.yaml",
+            "/tmp/x",
+            "a:b",
+            "NUL.yaml",
+            "abc. ",
+            "x~1.js",
+        ] {
+            assert!(dirs::profile_path_in(root.path(), name).is_err(), "{name}");
+        }
+        assert!(dirs::profile_path_in(root.path(), "my script.js").is_ok());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn timer_and_manual_writes_serialize_before_reading() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("profiles.yaml");
+        fs::write(&path, "items: []").await?;
+        let path_ref = &path;
+        let write = |value: &'static str| async move {
+            let _guard = PROFILE_WRITE_LOCK.lock().await;
+            let (mut profiles, rev) = IProfiles::read_index(path_ref).await?;
+            tokio::task::yield_now().await;
+            profiles
+                .items
+                .get_or_insert_with(Vec::new)
+                .push(item(value, "remote", &format!("{value}.yaml")));
+            replace_snapshot(path_ref, rev, serde_yaml_ng::to_string(&profiles)?.as_bytes())
+        };
+        let (timer, manual) = tokio::join!(write("timer"), write("manual"));
+        timer?;
+        manual?;
+        let (profiles, _) = IProfiles::read_index(&path).await?;
+        assert!(profiles.get_item("timer").is_ok());
+        assert!(profiles.get_item("manual").is_ok());
+        Ok(())
+    }
 }

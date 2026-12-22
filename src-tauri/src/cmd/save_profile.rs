@@ -18,6 +18,8 @@ pub async fn save_profile_file(index: String, file_data: Option<String>) -> CmdR
         None => return Ok(()),
     };
 
+    let _settings = crate::config::CONFIG_UPDATE_LOCK.lock().await;
+    let _profiles = crate::config::PROFILE_WRITE_LOCK.lock().await;
     let backup_trigger = match index.as_str() {
         "Merge" => Some(AutoBackupTrigger::GlobalMerge),
         "Script" => Some(AutoBackupTrigger::GlobalScript),
@@ -43,8 +45,7 @@ pub async fn save_profile_file(index: String, file_data: Option<String>) -> CmdR
     .await
     .stringify_err()?;
 
-    let profiles_dir = dirs::app_profiles_dir().stringify_err()?;
-    let file_path = profiles_dir.join(rel_path.as_str());
+    let file_path = dirs::profile_path(&rel_path).stringify_err()?;
     let file_path_str = file_path.to_string_lossy().to_string();
 
     // 保存新的配置文件
@@ -92,8 +93,9 @@ async fn handle_merge_file(
     match CoreConfigValidator::validate_config_file(file_path_str, Some(true)).await {
         Ok((true, _)) => {
             logging!(info, Type::Config, "[cmd配置save] merge文件语法验证通过");
-            if let Err(e) = CoreManager::global().update_config().await {
-                logging!(warn, Type::Config, "[cmd配置save] 更新整体配置时发生错误: {}", e);
+            if let Err(e) = CoreManager::global().update_settings(Default::default()).await {
+                restore_original(file_path, original_content).await?;
+                return Err(e.to_string().into());
             } else {
                 handle::Handle::refresh_clash();
             }

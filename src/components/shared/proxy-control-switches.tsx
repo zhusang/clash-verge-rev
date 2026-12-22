@@ -21,6 +21,7 @@ import { useSystemState } from '@/hooks/use-system-state'
 import { useTunModeToggle } from '@/hooks/use-tun-mode-toggle'
 import { useVerge } from '@/hooks/use-verge'
 import { showNotice } from '@/services/notice-service'
+import getSystem from '@/utils/get-system'
 
 interface ProxySwitchProps {
   label?: string
@@ -149,7 +150,9 @@ const ProxyControlSwitches = ({
 
   const onInstallService = useLockFn(async () => {
     try {
-      await installServiceAndRestartCore()
+      await installServiceAndRestartCore(
+        getSystem() === 'windows' && isServiceOk,
+      )
       await mutateSystemState()
     } catch (err) {
       showNotice.error(err)
@@ -199,24 +202,30 @@ const ProxyControlSwitches = ({
           extraIcons={
             <>
               {!isTunModeAvailable && (
-                <>
-                  <TooltipIcon
-                    title={t(
-                      'settings.sections.proxyControl.tooltips.tunUnavailable',
-                    )}
-                    icon={WarningRounded}
-                    sx={{ color: 'warning.main', ml: 1 }}
-                  />
-                  <TooltipIcon
-                    title={t(
-                      'settings.sections.proxyControl.actions.installService',
-                    )}
-                    icon={BuildRounded}
-                    color="primary"
-                    onClick={onInstallService}
-                    sx={{ ml: 1 }}
-                  />
-                </>
+                <TooltipIcon
+                  title={t(
+                    'settings.sections.proxyControl.tooltips.tunUnavailable',
+                  )}
+                  icon={WarningRounded}
+                  sx={{ color: 'warning.main', ml: 1 }}
+                />
+              )}
+              {(!isTunModeAvailable || getSystem() === 'windows') && (
+                <TooltipIcon
+                  title={
+                    isServiceOk
+                      ? t(
+                          'settings.sections.proxyControl.actions.repairService',
+                        )
+                      : t(
+                          'settings.sections.proxyControl.actions.installService',
+                        )
+                  }
+                  icon={BuildRounded}
+                  color="primary"
+                  onClick={onInstallService}
+                  sx={{ ml: 1 }}
+                />
               )}
               {isServiceOk && (
                 <TooltipIcon

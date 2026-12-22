@@ -48,6 +48,7 @@
       },
       "actions": {
         "installService": "安裝服務",
+        "repairService": "修復服務",
         "uninstallService": "解除安裝服務"
       },
       "fields": {

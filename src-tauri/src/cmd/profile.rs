@@ -6,11 +6,11 @@ use crate::{
         Config, IProfiles, PrfItem, PrfOption,
         profiles::{
             profiles_append_item_with_filedata_safe, profiles_delete_item_safe, profiles_patch_item_safe,
-            profiles_reorder_safe, profiles_save_file_safe,
+            profiles_reorder_safe, switch_profiles,
         },
         profiles_append_item_safe,
     },
-    core::{CoreManager, handle, timer::Timer, tray::Tray},
+    core::{handle, timer::Timer, tray::Tray},
     feat,
     process::AsyncHandler,
     utils::{dirs, help},
@@ -23,11 +23,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 static CURRENT_SWITCHING_PROFILE: AtomicBool = AtomicBool::new(false);
-
-// macOS can wait for a native authorization dialog before a DNS change or its rollback.
-const fn update_timeout(seconds: u64) -> Duration {
-    Duration::from_secs(if cfg!(target_os = "macos") { 300 } else { seconds })
-}
 
 #[tauri::command]
 pub async fn get_profiles() -> CmdResult<SharedDraft<IProfiles>> {
@@ -69,7 +64,7 @@ pub async fn enhance_profiles() -> CmdResult {
 /// 导入配置文件
 #[tauri::command]
 pub async fn import_profile(url: std::string::String, option: Option<PrfOption>) -> CmdResult<String> {
-    logging!(info, Type::Cmd, "[导入订阅] 开始导入: {}", help::mask_url(&url));
+    logging!(info, Type::Cmd, "[导入订阅] 开始导入");
 
     // 直接依赖 PrfItem::from_url 自身的超时/重试逻辑，不再使用 tokio::time::timeout 包裹
     let item = &mut match PrfItem::from_url(&url, None, None, option.as_ref()).await {
@@ -83,35 +78,14 @@ pub async fn import_profile(url: std::string::String, option: Option<PrfOption>)
         }
     };
 
-    match profiles_append_item_safe(item).await {
-        Ok(_) => match profiles_save_file_safe().await {
-            Ok(_) => {
-                logging!(info, Type::Cmd, "[导入订阅] 配置文件保存成功");
-            }
-            Err(e) => {
-                logging!(error, Type::Cmd, "[导入订阅] 保存配置文件失败: {}", e);
-            }
-        },
-        Err(e) => {
-            logging!(error, Type::Cmd, "[导入订阅] 保存配置失败: {}", e);
-            return Err(format!("导入订阅失败: {}", e).into());
-        }
-    }
+    profiles_append_item_safe(item).await.stringify_err()?;
 
     if let Some(uid) = &item.uid {
         logging!(info, Type::Cmd, "[导入订阅] 发送配置变更通知: {}", uid);
         handle::Handle::notify_profile_changed(uid);
     }
 
-    // 异步保存配置文件并发送全局通知
-    if let Some(uid) = &item.uid {
-        // 延迟发送，确保文件已完全写入
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        logging!(info, Type::Cmd, "[导入订阅] 发送配置变更通知: {}", uid);
-        handle::Handle::notify_profile_changed(uid);
-    }
-
-    logging!(info, Type::Cmd, "[导入订阅] 导入完成: {}", help::mask_url(&url));
+    logging!(info, Type::Cmd, "[导入订阅] 导入完成");
     Ok(item.uid.clone().unwrap_or_default())
 }
 
@@ -136,7 +110,6 @@ pub async fn reorder_profile(active_id: String, over_id: String) -> CmdResult {
 pub async fn create_profile(item: PrfItem, file_data: Option<String>) -> CmdResult {
     match profiles_append_item_with_filedata_safe(&item, file_data).await {
         Ok(_) => {
-            profiles_save_file_safe().await.stringify_err()?;
             // 发送配置变更通知
             if let Some(uid) = &item.uid {
                 logging!(info, Type::Cmd, "[创建订阅] 发送配置变更通知: {}", uid);
@@ -168,7 +141,6 @@ pub async fn update_profile(index: String, option: Option<PrfOption>) -> CmdResu
 pub async fn delete_profile(index: String) -> CmdResult {
     // 使用Send-safe helper函数
     let should_update = profiles_delete_item_safe(&index).await.stringify_err()?;
-    profiles_save_file_safe().await.stringify_err()?;
     if let Err(e) = Tray::global().update_tooltip().await {
         logging!(warn, Type::Cmd, "Warning: 异步更新托盘提示失败: {e}");
     }
@@ -177,25 +149,8 @@ pub async fn delete_profile(index: String) -> CmdResult {
         logging!(warn, Type::Cmd, "Warning: 异步更新托盘菜单失败: {e}");
     }
     if should_update {
-        let limit = update_timeout(10);
-        match tokio::time::timeout(limit, CoreManager::global().update_config()).await {
-            Ok(Ok((true, _))) => {
-                handle::Handle::refresh_clash();
-                // 发送配置变更通知
-                logging!(info, Type::Cmd, "[删除订阅] 发送配置变更通知: {}", index);
-                handle::Handle::notify_profile_changed(&index);
-            }
-            Ok(Ok((false, message))) => return Err(message),
-            Ok(Err(e)) => {
-                logging!(error, Type::Cmd, "{}", e);
-                return Err(e.to_string().into());
-            }
-            Err(_) => {
-                let err_msg = format!("update_config timeout ({}s)", limit.as_secs());
-                logging!(error, Type::Cmd, "{}", err_msg);
-                return Err(err_msg.into());
-            }
-        }
+        handle::Handle::refresh_clash();
+        handle::Handle::notify_profile_changed(&index);
     }
     Timer::global().refresh().await.stringify_err()?;
     Ok(())
@@ -212,7 +167,7 @@ async fn validate_new_profile(new_profile: &String) -> Result<(), ()> {
         match profiles_data.get_item(new_profile) {
             Ok(item) => {
                 if let Some(file) = &item.file {
-                    let path = dirs::app_profiles_dir().map(|dir| dir.join(file.as_str()));
+                    let path = dirs::profile_path(&file);
                     path.ok()
                 } else {
                     None
@@ -280,28 +235,7 @@ async fn validate_new_profile(new_profile: &String) -> Result<(), ()> {
     }
 }
 
-/// 执行配置更新并处理结果
-async fn restore_previous_profile(prev_profile: &String) -> CmdResult<()> {
-    logging!(info, Type::Cmd, "尝试恢复到之前的配置: {}", prev_profile);
-    let restore_profiles = IProfiles {
-        current: Some(prev_profile.to_owned()),
-        items: None,
-    };
-    Config::profiles()
-        .await
-        .edit_draft(|d| d.patch_config(&restore_profiles));
-    Config::profiles().await.apply();
-    crate::process::AsyncHandler::spawn(|| async move {
-        if let Err(e) = profiles_save_file_safe().await {
-            logging!(warn, Type::Cmd, "Warning: 异步保存恢复配置文件失败: {e}");
-        }
-    });
-    logging!(info, Type::Cmd, "成功恢复到之前的配置");
-    Ok(())
-}
-
 async fn handle_success(current_value: Option<&String>) -> CmdResult<bool> {
-    Config::profiles().await.apply();
     handle::Handle::refresh_clash();
 
     if let Err(e) = Tray::global().update_tooltip().await {
@@ -312,10 +246,6 @@ async fn handle_success(current_value: Option<&String>) -> CmdResult<bool> {
         logging!(warn, Type::Cmd, "Warning: 异步更新托盘菜单失败: {e}");
     }
 
-    if let Err(e) = profiles_save_file_safe().await {
-        logging!(warn, Type::Cmd, "Warning: 异步保存配置文件失败: {e}");
-    }
-
     if let Some(current) = current_value
         && WindowManager::get_main_window().is_some()
     {
@@ -324,51 +254,6 @@ async fn handle_success(current_value: Option<&String>) -> CmdResult<bool> {
     }
 
     Ok(true)
-}
-
-async fn handle_validation_failure(error_msg: String, current_profile: Option<&String>) -> CmdResult<bool> {
-    logging!(warn, Type::Cmd, "配置验证失败: {}", error_msg);
-    Config::profiles().await.discard();
-    if let Some(prev_profile) = current_profile {
-        restore_previous_profile(prev_profile).await?;
-    }
-    handle::Handle::notice_message("config_validate::error", error_msg);
-    Ok(false)
-}
-
-async fn handle_update_error<E: std::fmt::Display>(e: E) -> CmdResult<bool> {
-    logging!(warn, Type::Cmd, "更新过程发生错误: {}", e,);
-    Config::profiles().await.discard();
-    handle::Handle::notice_message("config_validate::boot_error", e.to_string());
-    Ok(false)
-}
-
-async fn handle_timeout(current_profile: Option<&String>) -> CmdResult<bool> {
-    let timeout_msg = format!(
-        "配置更新超时({}秒)，请检查配置验证和网络设置",
-        update_timeout(30).as_secs()
-    );
-    logging!(error, Type::Cmd, "{}", timeout_msg);
-    Config::profiles().await.discard();
-    if let Some(prev_profile) = current_profile {
-        restore_previous_profile(prev_profile).await?;
-    }
-    handle::Handle::notice_message("config_validate::timeout", timeout_msg);
-    Ok(false)
-}
-
-async fn perform_config_update(current_value: Option<&String>, current_profile: Option<&String>) -> CmdResult<bool> {
-    defer! {
-        CURRENT_SWITCHING_PROFILE.store(false, Ordering::Release);
-    }
-    let update_result = tokio::time::timeout(update_timeout(30), CoreManager::global().update_config()).await;
-
-    match update_result {
-        Ok(Ok((true, _))) => handle_success(current_value).await,
-        Ok(Ok((false, error_msg))) => handle_validation_failure(error_msg, current_profile).await,
-        Ok(Err(e)) => handle_update_error(e).await,
-        Err(_) => handle_timeout(current_profile).await,
-    }
 }
 
 /// 修改profiles的配置
@@ -382,6 +267,7 @@ pub async fn patch_profiles_config(profiles: IProfiles) -> CmdResult<bool> {
         return Ok(false);
     }
 
+    defer! { CURRENT_SWITCHING_PROFILE.store(false, Ordering::Release); }
     let target_profile = profiles.current.as_ref();
 
     logging!(info, Type::Cmd, "开始修改配置文件，目标profile: {:?}", target_profile);
@@ -395,12 +281,13 @@ pub async fn patch_profiles_config(profiles: IProfiles) -> CmdResult<bool> {
         && previous_profile.as_ref() != Some(switch_to_profile)
         && validate_new_profile(switch_to_profile).await.is_err()
     {
-        CURRENT_SWITCHING_PROFILE.store(false, Ordering::Release);
         return Ok(false);
     }
-    Config::profiles().await.edit_draft(|d| d.patch_config(&profiles));
-
-    perform_config_update(target_profile, previous_profile.as_ref()).await
+    if let Err(e) = switch_profiles(&profiles).await {
+        handle::Handle::notice_message("config_validate::error", e.to_string());
+        return Ok(false);
+    }
+    handle_success(target_profile).await
 }
 
 /// 根据profile name修改profiles
@@ -462,7 +349,7 @@ pub async fn view_profile(index: String) -> CmdResult {
         .as_ref()
         .ok_or("the file field is null")?;
 
-    let path = dirs::app_profiles_dir().stringify_err()?.join(file.as_str());
+    let path = dirs::profile_path(&file).stringify_err()?;
     if !path.exists() {
         return CmdResult::Err(format!("file not found \"{}\"", path.display()).into());
     }

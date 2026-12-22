@@ -1,6 +1,6 @@
 [package]
 name = "clash-verge"
-version = "3.5.0"
+version = "3.5.1"
 description = "clash verge"
 authors = ["zzzgydi", "Tunglies", "wonfen", "MystiPanda"]
 license = "GPL-3.0-only"
@@ -8,7 +8,7 @@ repository = "https://github.com/clash-verge-rev/clash-verge-rev.git"
 default-run = "clash-verge"
 build = "build.rs"
 edition = "2024"
-rust-version = "1.91"
+rust-version = "1.100"
 
 [lib]
 name = "app_lib"
@@ -27,7 +27,7 @@ tracing = []
 identifier = "io.github.clash-verge-rev.clash-verge-rev"
 
 [build-dependencies]
-tauri-build = { version = "2.5.6", features = [] }
+tauri-build = { version = "2.8.1", features = [] }
 
 [dependencies]
 clash-verge-draft = { workspace = true }
@@ -82,13 +82,14 @@ tauri-plugin-fs = "2.4.5"
 tauri-plugin-process = "2.3.1"
 tauri-plugin-deep-link = "2.4.7"
 tauri-plugin-window-state = "2.4.1"
-zip = "8.3.1"
+zip = "9.9.0"
 flate2 = "1.1.9"
 sha2 = "0.10.9"
 reqwest_dav = "0.3.3"
 aes-gcm = { version = "0.10.3", features = ["std"] }
 base64 = "0.22.1"
 getrandom = "0.4.2"
+tempfile = "3.27.0"
 futures = "0.3.32"
 gethostname = "1.1.0"
 scopeguard = "1.2.0"
@@ -103,9 +104,6 @@ tauri-plugin-devtools = { version = "2.0.1" }
 tauri-plugin-mihomo = { path = "../vendor/tauri-plugin-mihomo" }
 clash_verge_logger = { git = "https://github.com/clash-verge-rev/clash-verge-logger" }
 async-trait = "0.1.89"
-clash_verge_service_ipc = { version = "2.2.0", features = [
-  "client",
-], git = "https://github.com/clash-verge-rev/clash-verge-service-ipc" }
 arc-swap = "1.9.0"
 tokio-rustls = "0.26"
 rustls = { version = "0.23", features = ["ring"] }
@@ -117,7 +115,15 @@ rusqlite = { version = "0.36", features = ["bundled"] }
 # Use the git repo until the next release after v2.0.0.
 dark-light = { git = "https://github.com/rust-dark-light/dark-light" }
 
+[target.'cfg(unix)'.dependencies]
+# Unix uses the existing daemon and socket protocol until its own migration.
+legacy_service_ipc = { package = "clash_verge_service_ipc", version = "=2.2.0", git = "https://github.com/clash-verge-rev/clash-verge-service-ipc", rev = "62e0fe76279350303373e13cbdb6af32a04abe0f", features = ["client"] }
+
 [target.'cfg(windows)'.dependencies]
+clash_verge_service_ipc = { version = "=2.8.2", git = "https://github.com/clash-verge-rev/clash-verge-service-ipc.git", rev = "3e06ff153e9cb19ae20e0a61f861b371d3f7b2aa", default-features = false, features = ["client"] }
+hex = "0.4.3"
+thiserror = "2"
+
 deelevate = { workspace = true }
 # `runas` 会 WaitForSingleObject(INFINITE) 等待子进程结束，只适合服务安装器等
 # 等待型子进程，不能用于启动 GUI 新实例；提权重启改用下方的 ShellExecuteExW。
@@ -126,6 +132,9 @@ winreg = "0.56.0"
 windows = { version = "0.62.2", features = ["Win32_Globalization"] }
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Threading",
   "Win32_Networking_WinSock",
   # SHELLEXECUTEINFOW / ShellExecuteExW 受 Win32_System_Registry 门控
   "Win32_System_Registry",
@@ -136,11 +145,9 @@ windows-sys = { version = "0.61", features = [
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-autostart = "2.5.1"
 tauri-plugin-global-shortcut = "2.3.1"
-tauri-plugin-updater = "2.10.0"
 
 [dev-dependencies]
 criterion = { workspace = true }
-tempfile = "3.27.0"
 
 [lints]
 workspace = true

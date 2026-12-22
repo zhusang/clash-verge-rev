@@ -12,6 +12,7 @@ import fetch from 'node-fetch'
 import { extract } from 'tar'
 
 import { log_debug, log_error, log_info, log_success } from './utils.mjs'
+import { prepareWindowsService } from './windows-service.mjs'
 
 /**
  * Prebuild script with optimization features:
@@ -586,9 +587,15 @@ const tasks = [
     retry: 5,
   },
   { name: 'plugin', func: resolvePlugin, retry: 5, winOnly: true },
-  { name: 'service', func: resolveService, retry: 5 },
-  { name: 'install', func: resolveInstall, retry: 5 },
-  { name: 'uninstall', func: resolveUninstall, retry: 5 },
+  {
+    name: 'windows-service',
+    winOnly: true,
+    func: () => prepareWindowsService(cwd, SIDECAR_HOST, downloadFile, FORCE),
+    retry: 3,
+  },
+  { name: 'service', func: resolveService, retry: 5, unixOnly: true },
+  { name: 'install', func: resolveInstall, retry: 5, unixOnly: true },
+  { name: 'uninstall', func: resolveUninstall, retry: 5, unixOnly: true },
   { name: 'mmdb', func: resolveMmdb, retry: 5 },
   { name: 'geosite', func: resolveGeosite, retry: 5 },
   { name: 'geoip', func: resolveGeoIP, retry: 5 },

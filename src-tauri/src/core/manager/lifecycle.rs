@@ -1,4 +1,5 @@
 use super::{CoreManager, RunningMode};
+#[cfg(windows)]
 use crate::cmd::StringifyErr as _;
 use crate::config::{CONFIG_UPDATE_LOCK, Config, IVerge};
 use crate::core::handle::Handle;
@@ -16,6 +17,30 @@ impl CoreManager {
     pub async fn start_core(&self) -> Result<()> {
         let _settings = CONFIG_UPDATE_LOCK.lock().await;
         let _guard = self.lifecycle_lock.lock().await;
+        #[cfg(windows)]
+        {
+            let result = self.start_core_inner().await;
+            let service_ready = matches!(SERVICE_MANAGER.lock().await.current(), ServiceStatus::Ready);
+            if let Err(err) = &result
+                && service_ready
+                && !Config::verge().await.latest_arc().enable_tun_mode.unwrap_or(false)
+                && crate::core::service::idle().await
+                && crate::core::service::legacy_pipe_idle()
+                && !Handle::global().is_exiting()
+            {
+                super::upgrade::wait_for_shutdown().await?;
+                Handle::notice_message(
+                    "set_config::error",
+                    format!("服务启动失败，已切换至独立内核，请修复服务。{err}"),
+                );
+                self.start_core_by_sidecar().await?;
+                self.after_core_process();
+                crate::feat::refresh_global_exit();
+                return Ok(());
+            }
+            result
+        }
+        #[cfg(unix)]
         self.start_core_inner().await
     }
 
@@ -27,10 +52,16 @@ impl CoreManager {
             self.after_core_process();
         }
 
-        match *self.get_running_mode() {
+        let started = match *self.get_running_mode() {
             RunningMode::Service => self.start_core_by_service().await,
             RunningMode::NotRunning | RunningMode::Sidecar => self.start_core_by_sidecar().await,
+        };
+        if started.is_ok() {
+            crate::feat::refresh_global_exit();
+        } else {
+            self.set_running_mode(RunningMode::NotRunning);
         }
+        started
     }
 
     pub async fn stop_core(&self) -> Result<()> {
@@ -93,21 +124,31 @@ impl CoreManager {
     }
 
     pub async fn change_core(&self, clash_core: &String) -> Result<(), String> {
-        let guard = self.lifecycle_lock.lock().await;
+        let _settings = CONFIG_UPDATE_LOCK.lock().await;
         if !IVerge::VALID_CLASH_CORES.contains(&clash_core.as_str()) {
-            return Err(format!("Invalid clash core: {}", clash_core).into());
+            return Err("无效的内核名称".into());
         }
-
-        Config::verge().await.edit_draft(|d| {
-            d.clash_core = Some(clash_core.to_owned());
-        });
-        Config::verge().await.apply();
-
-        let verge_data = Config::verge().await.latest_arc();
-        verge_data.save_file().await.map_err(|e| e.to_string())?;
-        drop(guard);
-
-        self.update_config().await.stringify_err()?;
+        #[cfg(windows)]
+        if matches!(SERVICE_MANAGER.lock().await.current(), ServiceStatus::Ready) {
+            crate::core::service::verify_approved_core(clash_core)
+                .await
+                .stringify_err()?;
+        }
+        let verge = Config::verge().await;
+        verge.edit_draft(|d| d.clash_core = Some(clash_core.clone()));
+        let result: Result<()> = async {
+            self.restart_core_locked().await?;
+            verge.latest_arc().save_file().await
+        }
+        .await;
+        if let Err(err) = result {
+            verge.discard();
+            if let Err(rollback) = self.restart_core_locked().await {
+                return Err(format!("切换内核失败，原内核恢复失败。{err} / {rollback}").into());
+            }
+            return Err(format!("切换内核失败，已恢复原内核。{err}").into());
+        }
+        verge.apply();
         Ok(())
     }
 
@@ -121,6 +162,14 @@ impl CoreManager {
             _ => RunningMode::Sidecar,
         };
 
+        #[cfg(windows)]
+        if mode == RunningMode::Sidecar {
+            ensure!(
+                crate::core::service::legacy_pipe_idle(),
+                "旧版内核仍在运行，请先退出旧客户端或修复服务"
+            );
+            super::upgrade::wait_for_shutdown().await?;
+        }
         self.set_running_mode(mode);
         Ok(())
     }

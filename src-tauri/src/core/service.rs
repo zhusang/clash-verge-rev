@@ -1,17 +1,36 @@
-use crate::{
-    config::{Config, IClashTemp},
-    core::{logger::Logger, tray::Tray},
-    utils::dirs,
+use crate::{config::Config, core::tray::Tray, utils::dirs};
+#[cfg(unix)]
+use {
+    crate::{config::IClashTemp, core::logger::Logger},
+    clash_verge_service_ipc::CoreConfig,
+    compact_str::CompactString,
+    std::{borrow::Cow, env::current_exe},
 };
-use anyhow::{Context as _, Result, anyhow, bail};
+
+#[cfg(windows)]
+mod bundle;
+#[cfg(windows)]
+pub(crate) mod owner;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(crate) use windows::{
+    get_clash_logs_by_service, idle, legacy_pipe_idle, stage_approved_core, stage_runtime, stop_core_by_service,
+    update_writer, verify_approved_core,
+};
+#[cfg(windows)]
+use windows::{install_service, start_with_existing_service};
+
+#[cfg(unix)]
+use anyhow::Context as _;
+use anyhow::{Result, bail};
 use backon::{ConstantBuilder, Retryable as _};
-use clash_verge_logging::{Type, logging, logging_error};
-use clash_verge_service_ipc::CoreConfig;
-use compact_str::CompactString;
+#[cfg(unix)]
+use clash_verge_logging::logging_error;
+use clash_verge_logging::{Type, logging};
+
 use once_cell::sync::Lazy;
 use std::{
-    borrow::Cow,
-    env::current_exe,
     path::{Path, PathBuf},
     process::Command as StdCommand,
     time::Duration,
@@ -34,6 +53,7 @@ pub struct ServiceManager(ServiceStatus);
 
 #[cfg(target_os = "windows")]
 fn uninstall_service() -> Result<()> {
+    windows::check_registration(false)?;
     logging!(info, Type::Service, "uninstall service");
 
     use deelevate::{PrivilegeLevel, Token};
@@ -59,53 +79,6 @@ fn uninstall_service() -> Result<()> {
             "failed to uninstall service with status {}",
             status.code().unwrap_or(-1)
         );
-    }
-
-    Ok(())
-}
-
-#[cfg(target_os = "windows")]
-fn install_service() -> Result<()> {
-    use std::process::Output;
-    logging!(info, Type::Service, "install service");
-
-    use deelevate::{PrivilegeLevel, Token};
-    use runas::Command as RunasCommand;
-    use std::os::windows::process::CommandExt as _;
-
-    let binary_path = dirs::service_path()?;
-    let install_path = binary_path.with_file_name("clash-verge-service-install.exe");
-
-    if !install_path.exists() {
-        bail!(format!("installer not found: {install_path:?}"));
-    }
-
-    let token = Token::with_current_process()?;
-    let level = token.privilege_level()?;
-    let output = match level {
-        PrivilegeLevel::NotPrivileged => {
-            let status = RunasCommand::new(&install_path).show(false).status()?;
-            Output {
-                status,
-                stdout: Vec::new(),
-                stderr: Vec::new(),
-            }
-        }
-        _ => {
-            // StdCommand returns Output directly
-            StdCommand::new(&install_path).creation_flags(0x08000000).output()?
-        }
-    };
-
-    if let Some((code, err)) = check_output_error(&output) {
-        logging!(
-            error,
-            Type::Service,
-            "failed to install service code: {}, details: {}",
-            code,
-            err
-        );
-        bail!("failed to install service code: {}, details: {}", code, err);
     }
 
     Ok(())
@@ -298,6 +271,7 @@ fn install_service() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn check_output_error(output: &std::process::Output) -> Option<(i32, Cow<'_, str>)> {
     if output.status.success() {
         return None;
@@ -317,7 +291,8 @@ fn check_output_error(output: &std::process::Output) -> Option<(i32, Cow<'_, str
 fn reinstall_service() -> Result<()> {
     logging!(info, Type::Service, "reinstall service");
 
-    // 先卸载服务
+    // Windows installer replaces the service and approves both cores in one elevation.
+    #[cfg(unix)]
     if let Err(err) = uninstall_service() {
         logging!(warn, Type::Service, "failed to uninstall service: {}", err);
     }
@@ -341,6 +316,7 @@ fn force_reinstall_service() -> Result<()> {
 }
 
 /// 尝试使用服务启动core
+#[cfg(unix)]
 pub(super) async fn start_with_existing_service(config_file: &PathBuf) -> Result<()> {
     logging!(info, Type::Service, "尝试使用现有服务启动核心");
 
@@ -385,6 +361,7 @@ pub(super) async fn run_core_by_service(config_file: &PathBuf) -> Result<()> {
     start_with_existing_service(config_file).await
 }
 
+#[cfg(unix)]
 pub(super) async fn get_clash_logs_by_service() -> Result<Vec<CompactString>> {
     logging!(info, Type::Service, "正在获取服务模式下的 Clash 日志");
 
@@ -403,6 +380,7 @@ pub(super) async fn get_clash_logs_by_service() -> Result<Vec<CompactString>> {
 }
 
 /// 通过服务停止core
+#[cfg(unix)]
 pub(super) async fn stop_core_by_service() -> Result<()> {
     logging!(info, Type::Service, "通过服务停止核心 (IPC)");
 
@@ -437,6 +415,9 @@ pub async fn is_service_available() -> Result<()> {
 
 async fn check_service_available_once() -> Result<()> {
     Path::metadata(clash_verge_service_ipc::IPC_PATH.as_ref())?;
+    #[cfg(windows)]
+    windows::check_version().await?;
+    #[cfg(unix)]
     clash_verge_service_ipc::connect().await?;
     Ok(())
 }
@@ -470,16 +451,7 @@ async fn wait_for_service_ipc(status: &mut ServiceManager, reason: &str) -> Resu
         .with_delay(config.retry_delay)
         .with_max_times(config.max_retries);
 
-    let result = (|| async {
-        if Path::new(clash_verge_service_ipc::IPC_PATH).exists() {
-            clash_verge_service_ipc::connect().await?;
-            Ok(())
-        } else {
-            Err(anyhow!("IPC path not ready"))
-        }
-    })
-    .retry(backoff)
-    .await;
+    let result = check_service_available_once.retry(backoff).await;
 
     if result.is_ok() {
         status.0 = ServiceStatus::Ready;
@@ -506,8 +478,21 @@ impl ServiceManager {
     }
 
     pub async fn init(&mut self) -> Result<()> {
-        if let Err(e) = clash_verge_service_ipc::connect().await {
-            self.0 = ServiceStatus::Unavailable("服务连接失败: {e}".to_string());
+        if let Err(e) = check_service_available_once().await {
+            #[cfg(windows)]
+            let notify = !matches!(&self.0, ServiceStatus::NeedsReinstall);
+            self.0 = ServiceStatus::Unavailable(format!("服务连接失败: {e}"));
+            #[cfg(windows)]
+            if is_service_ipc_path_exists() && notify {
+                crate::core::handle::Handle::notice_message(
+                    "set_config::error",
+                    "Windows 服务不可用或版本不兼容，请在设置中修复服务",
+                );
+            }
+            #[cfg(windows)]
+            if is_service_ipc_path_exists() {
+                self.0 = ServiceStatus::NeedsReinstall;
+            }
             return Err(e);
         }
         Ok(())
@@ -520,13 +505,22 @@ impl ServiceManager {
     pub async fn refresh(&mut self) -> Result<()> {
         let status = self.check_service_comprehensive().await;
         self.0 = status.clone();
+        #[cfg(windows)]
+        if status != ServiceStatus::Ready {
+            bail!("Windows 服务不可用或版本不兼容，请在设置中修复服务");
+        }
+        #[cfg(unix)]
         logging_error!(Type::Service, self.handle_service_status(&status).await);
         Ok(())
     }
 
     /// 综合服务状态检查（一次性完成所有检查）
     pub async fn check_service_comprehensive(&self) -> ServiceStatus {
-        if clash_verge_service_ipc::is_reinstall_service_needed().await {
+        #[cfg(windows)]
+        let incompatible = check_service_available_once().await.is_err();
+        #[cfg(unix)]
+        let incompatible = clash_verge_service_ipc::is_reinstall_service_needed().await;
+        if incompatible {
             ServiceStatus::NeedsReinstall
         } else {
             ServiceStatus::Ready
@@ -558,6 +552,8 @@ impl ServiceManager {
             ServiceStatus::UninstallRequired => {
                 logging!(info, Type::Service, "服务需要卸载，执行卸载流程");
                 uninstall_service()?;
+                #[cfg(windows)]
+                windows::clear_session();
                 self.0 = ServiceStatus::Unavailable("Service Uninstalled".into());
             }
             ServiceStatus::Unavailable(reason) => {
@@ -567,6 +563,10 @@ impl ServiceManager {
             }
         }
 
+        #[cfg(windows)]
+        if matches!(status, ServiceStatus::UninstallRequired) {
+            let _ = windows::mark_installation(false);
+        }
         // 防止服务安装成功后，内核未完全启动导致系统托盘无法获取代理节点信息
         Tray::global().update_menu().await?;
         Ok(())

@@ -1,6 +1,7 @@
 import { useMemo } from 'react'
 
 import { useAppData } from '@/providers/app-data-context'
+import { resolveProxyExit } from '@/utils/proxy-exit'
 
 // 定义代理组类型
 interface ProxyGroup {
@@ -24,7 +25,7 @@ export const useCurrentProxy = () => {
 
     // 默认信息
     let primaryGroupName = 'GLOBAL'
-    let currentName = global?.now
+    let currentName = currentMode === 'direct' ? 'DIRECT' : global?.now
 
     // 在规则模式下，寻找主要代理组（通常是第一个或者名字包含特定关键词的组）
     if (currentMode === 'rule' && groups.length > 0) {
@@ -49,6 +50,7 @@ export const useCurrentProxy = () => {
       }
     }
 
+    currentName = resolveProxyExit(currentName, records).name
     // 如果找不到当前节点，返回null
     if (!currentName) return { currentProxy: null, primaryGroupName }
 

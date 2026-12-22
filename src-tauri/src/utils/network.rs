@@ -183,7 +183,7 @@ impl NetworkManager {
         let response = match request_builder.send().await {
             Ok(resp) => resp,
             Err(e) => {
-                return Err(anyhow::anyhow!("Request failed: {}", e));
+                return Err(e.without_url().into());
             }
         };
 
@@ -192,7 +192,7 @@ impl NetworkManager {
         let body = match response.text().await {
             Ok(text) => text.into(),
             Err(e) => {
-                return Err(anyhow::anyhow!("Failed to read response body: {}", e));
+                return Err(e.without_url().into());
             }
         };
 

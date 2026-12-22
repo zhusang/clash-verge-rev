@@ -92,7 +92,7 @@ fn save_channel_id(channel_id: &str) {
 }
 
 pub async fn apply_channel_config() {
-    use crate::config::{Config, PrfItem, PrfOption};
+    use crate::config::{PrfItem, PrfOption};
     use clash_verge_logging::{Type, logging};
 
     let current_channel = get_channel_id();
@@ -109,17 +109,11 @@ pub async fn apply_channel_config() {
 
     // If the channel ID hasn't changed, skip
     if saved_channel.as_deref() == Some(&channel_id) {
-        logging!(info, Type::Setup, "渠道标识未变化 ({}), 跳过配置拉取", channel_id);
+        logging!(info, Type::Setup, "渠道标识未变化，跳过配置拉取");
         return;
     }
 
-    logging!(
-        info,
-        Type::Setup,
-        "检测到渠道变更: {:?} -> {}, 开始拉取对应配置...",
-        saved_channel,
-        channel_id
-    );
+    logging!(info, Type::Setup, "检测到渠道变更，开始拉取对应配置");
 
     let url = format!("https://v.dodoj.com/s/{}", channel_id);
     let prf_opt = PrfOption::default();
@@ -133,7 +127,6 @@ pub async fn apply_channel_config() {
     {
         Ok(Ok(mut item)) => {
             if (crate::config::profiles_append_item_safe(&mut item).await).is_ok() {
-                let _ = crate::config::profiles::profiles_save_file_safe().await;
                 logging!(info, Type::Setup, "渠道配置已被拉取并保存到列表");
 
                 if let Some(uid) = &item.uid {
@@ -141,25 +134,18 @@ pub async fn apply_channel_config() {
                         current: Some(uid.clone()),
                         items: None,
                     };
-                    Config::profiles()
-                        .await
-                        .edit_draft(|d| d.patch_config(&switch_profiles));
-                    Config::profiles().await.apply();
-                    let _ = crate::config::profiles::profiles_save_file_safe().await;
-                    logging!(info, Type::Setup, "配置已生效为默认选项");
-
-                    // Trigger core engine reload and UI refresh
-                    use crate::core::{CoreManager, handle};
-                    if let Ok((true, _)) = CoreManager::global().update_config().await {
-                        handle::Handle::refresh_clash();
-                        logging!(info, Type::Setup, "代理服务端应用节点成功");
+                    if crate::config::switch_profiles(&switch_profiles).await.is_err() {
+                        logging!(warn, Type::Setup, "渠道配置校验失败");
+                        return;
                     }
+                    use crate::core::handle;
+                    handle::Handle::refresh_clash();
                     handle::Handle::notify_profile_changed(uid);
                 }
 
                 // Save the channel ID after successful application
                 save_channel_id(&channel_id);
-                logging!(info, Type::Setup, "渠道标识已缓存: {}", channel_id);
+                logging!(info, Type::Setup, "渠道标识已缓存");
             }
         }
         Ok(Err(e)) => {

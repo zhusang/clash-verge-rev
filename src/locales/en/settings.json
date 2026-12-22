@@ -48,6 +48,7 @@
       },
       "actions": {
         "installService": "Install Service",
+        "repairService": "Repair Service",
         "uninstallService": "Uninstall Service"
       },
       "fields": {

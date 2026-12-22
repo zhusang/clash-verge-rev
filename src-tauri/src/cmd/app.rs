@@ -29,7 +29,8 @@ pub async fn open_logs_dir() -> CmdResult<()> {
 /// 打开网页链接
 #[tauri::command]
 pub fn open_web_url(url: String) -> CmdResult<()> {
-    open::that(url.as_str()).stringify_err()
+    let url = crate::utils::help::safe_web_url(&url).stringify_err()?;
+    open::that(url.as_str()).map_err(|_| "无法打开网页".into())
 }
 
 // TODO 后续可以为前端提供接口，当前作为托盘菜单使用

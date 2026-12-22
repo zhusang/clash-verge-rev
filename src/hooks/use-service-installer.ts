@@ -1,6 +1,6 @@
 import { useCallback } from 'react'
 
-import { installService, restartCore } from '@/services/cmds'
+import { installService, repairService, restartCore } from '@/services/cmds'
 import { showNotice } from '@/services/notice-service'
 
 import { useSystemState } from './use-system-state'
@@ -25,20 +25,23 @@ const executeWithErrorHandling = async (
 export const useServiceInstaller = () => {
   const { mutateSystemState } = useSystemState()
 
-  const installServiceAndRestartCore = useCallback(async () => {
-    await executeWithErrorHandling(
-      () => installService(),
-      'settings.statuses.clashService.installing',
-      'settings.feedback.notifications.clashService.installSuccess',
-    )
+  const installServiceAndRestartCore = useCallback(
+    async (repair = false) => {
+      await executeWithErrorHandling(
+        repair ? repairService : installService,
+        'settings.statuses.clashService.installing',
+        'settings.feedback.notifications.clashService.installSuccess',
+      )
 
-    await executeWithErrorHandling(
-      () => restartCore(),
-      'settings.statuses.clash.restarting',
-      'settings.feedback.notifications.clash.restartSuccess',
-    )
+      await executeWithErrorHandling(
+        () => restartCore(),
+        'settings.statuses.clash.restarting',
+        'settings.feedback.notifications.clash.restartSuccess',
+      )
 
-    await mutateSystemState()
-  }, [mutateSystemState])
+      await mutateSystemState()
+    },
+    [mutateSystemState],
+  )
   return { installServiceAndRestartCore }
 }

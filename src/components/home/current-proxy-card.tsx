@@ -40,6 +40,7 @@ import { useVerge } from '@/hooks/use-verge'
 import { useAppData } from '@/providers/app-data-context'
 import delayManager from '@/services/delay'
 import { debugLog } from '@/utils/debug'
+import { resolveProxyExit } from '@/utils/proxy-exit'
 
 // 本地存储的键名
 const STORAGE_KEY_GROUP = 'clash-verge-selected-proxy-group'
@@ -250,14 +251,10 @@ export const CurrentProxyCard = () => {
     latestTimeoutRef.current = verge?.default_latency_timeout || 10000
   }, [verge?.default_latency_timeout])
 
+  const exit = resolveProxyExit(state.selection.proxy, state.proxyData.records)
   useEffect(() => {
-    if (!state.selection.proxy) {
-      latestProxyRecordRef.current = null
-      return
-    }
-    latestProxyRecordRef.current =
-      state.proxyData.records?.[state.selection.proxy] || null
-  }, [state.selection.proxy, state.proxyData.records])
+    latestProxyRecordRef.current = state.proxyData.records[exit.name] ?? null
+  }, [exit.name, state.proxyData.records])
 
   // 初始化选择的组
   useEffect(() => {
@@ -528,8 +525,8 @@ export const CurrentProxyCard = () => {
 
   // 获取要显示的代理节点
   const currentProxy = useMemo(() => {
-    return state.displayProxy
-  }, [state.displayProxy])
+    return state.proxyData.records[exit.name] ?? null
+  }, [exit.name, state.proxyData.records])
 
   // 获取当前节点的延迟（增加非空校验）
   const currentDelay =
@@ -548,7 +545,7 @@ export const CurrentProxyCard = () => {
     if (isDirectMode) return
 
     const groupName = state.selection.group
-    const proxyName = state.selection.proxy
+    const proxyName = exit.name
 
     if (!groupName || !proxyName) return
 
@@ -589,7 +586,7 @@ export const CurrentProxyCard = () => {
     isDirectMode,
     refreshProxy,
     state.selection.group,
-    state.selection.proxy,
+    exit.name,
     sortType,
     setDelaySortRefresh,
   ])
@@ -632,16 +629,20 @@ export const CurrentProxyCard = () => {
 
   // 自定义渲染选择框中的值
   const renderProxyValue = (selected: string) => {
-    if (!selected || !state.proxyData.records[selected]) return selected
+    const resolved = resolveProxyExit(selected, state.proxyData.records)
+    if (!resolved.name) return '—'
+    if (!state.proxyData.records[resolved.name]) return resolved.name
 
     const delayValue = delayManager.getDelayFix(
-      state.proxyData.records[selected],
+      state.proxyData.records[resolved.name],
       state.selection.group,
     )
 
     return (
       <Box sx={{ display: 'flex', justifyContent: 'space-between' }}>
-        <Typography noWrap>{selected}</Typography>
+        <Typography noWrap title={resolved.path.join(' → ')}>
+          {resolved.name}
+        </Typography>
         <Chip
           size="small"
           label={delayManager.formatDelay(delayValue)}

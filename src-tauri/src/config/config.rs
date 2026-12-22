@@ -68,7 +68,14 @@ impl Config {
     /// 初始化订阅
     pub async fn init_config() -> Result<()> {
         let _settings = CONFIG_UPDATE_LOCK.lock().await;
-        Self::ensure_default_profile_items().await?;
+        if super::profiles::index_writable() {
+            Self::ensure_default_profile_items().await?;
+        } else {
+            handle::Handle::notice_message(
+                "set_config::error",
+                "订阅索引读取失败，已保留原文件。请恢复 profiles.yaml 后重启。",
+            );
+        }
 
         let verge = Self::verge().await.latest_arc();
         clash_verge_i18n::sync_locale(verge.language.as_deref());
@@ -108,12 +115,6 @@ impl Config {
         if let Some((msg_type, msg_content)) = validation_result {
             sleep(timing::STARTUP_ERROR_DELAY).await;
             handle::Handle::notice_message(msg_type, msg_content);
-        }
-
-        {
-            let profiles = Self::profiles().await.data_arc();
-            // Logging error internally
-            let _ = profiles.cleanup_orphaned_files().await;
         }
 
         Ok(())
@@ -316,9 +317,7 @@ impl Config {
         });
 
         let save_profiles_task = AsyncHandler::spawn(|| async {
-            let profiles = Self::profiles().await;
-            profiles.apply();
-            logging_error!(Type::Config, profiles.data_arc().save_file().await);
+            logging_error!(Type::Config, super::profiles::profiles_save_file_safe().await);
         });
 
         let _ = tokio::join!(save_clash_task, save_verge_task, save_profiles_task);

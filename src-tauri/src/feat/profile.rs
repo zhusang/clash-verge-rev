@@ -1,8 +1,7 @@
 use crate::{
     cmd,
-    config::{Config, PrfItem, PrfOption, profiles::profiles_draft_update_item_safe},
+    config::{Config, PrfItem, PrfOption, profiles::ProfileDownload},
     core::{CoreManager, handle, tray},
-    utils::help::{mask_err, mask_url},
 };
 use anyhow::{Result, bail};
 use clash_verge_logging::{Type, logging, logging_error};
@@ -18,49 +17,19 @@ pub async fn toggle_proxy_profile(profile_index: String) {
 }
 
 pub async fn switch_proxy_node(group_name: &str, proxy_name: &str) {
-    match handle::Handle::mihomo()
-        .await
-        .select_node_for_group(group_name, proxy_name)
-        .await
-    {
-        Ok(_) => {
-            logging!(info, Type::Tray, "切换代理成功: {} -> {}", group_name, proxy_name);
+    let _settings = crate::config::CONFIG_UPDATE_LOCK.lock().await;
+    let mihomo = handle::Handle::mihomo().await;
+    for _ in 0..2 {
+        if mihomo.select_node_for_group(group_name, proxy_name).await.is_ok() {
+            if group_name == "GLOBAL" && crate::config::record_global_choice(proxy_name).await.is_err() {
+                handle::Handle::notice_message("set_config::error", "无法保存全局代理选择");
+            }
             let _ = handle::Handle::app_handle().emit("verge://refresh-proxy-config", ());
             let _ = tray::Tray::global().update_menu().await;
             return;
         }
-        Err(err) => {
-            logging!(
-                error,
-                Type::Tray,
-                "切换代理失败: {} -> {}, 错误: {:?}",
-                group_name,
-                proxy_name,
-                err
-            );
-        }
     }
-
-    match handle::Handle::mihomo()
-        .await
-        .select_node_for_group(group_name, proxy_name)
-        .await
-    {
-        Ok(_) => {
-            logging!(info, Type::Tray, "代理切换回退成功: {} -> {}", group_name, proxy_name);
-            let _ = tray::Tray::global().update_menu().await;
-        }
-        Err(err) => {
-            logging!(
-                error,
-                Type::Tray,
-                "代理切换最终失败: {} -> {}, 错误: {:?}",
-                group_name,
-                proxy_name,
-                err
-            );
-        }
-    }
+    handle::Handle::notice_message("set_config::error", "切换代理失败");
 }
 
 async fn should_update_profile(uid: &String, ignore_auto_update: bool) -> Result<Option<(String, Option<PrfOption>)>> {
@@ -79,17 +48,6 @@ async fn should_update_profile(uid: &String, ignore_auto_update: bool) -> Result
         logging!(info, Type::Config, "[订阅更新] {} 禁止自动更新，跳过更新", uid);
         Ok(None)
     } else {
-        logging!(
-            info,
-            Type::Config,
-            "[订阅更新] {} 是远程订阅，URL: {}",
-            uid,
-            mask_url(
-                item.url
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("Profile URL is None"))?
-            )
-        );
         Ok(Some((
             item.url.clone().ok_or_else(|| anyhow::anyhow!("Profile URL is None"))?,
             item.option.clone(),
@@ -113,6 +71,7 @@ async fn perform_profile_update(
     };
     let profiles = Config::profiles().await;
     let profiles_arc = profiles.latest_arc();
+    let download = ProfileDownload::begin(profiles_arc.get_item(uid)?, url)?;
     let profile_name = profiles_arc
         .get_name_by_uid(uid)
         .cloned()
@@ -123,7 +82,7 @@ async fn perform_profile_update(
     match PrfItem::from_url(url, None, None, merged_opt.as_ref()).await {
         Ok(mut item) => {
             logging!(info, Type::Config, "[订阅更新] 更新订阅配置成功");
-            profiles_draft_update_item_safe(uid, &mut item).await?;
+            let is_current = download.commit(uid, &mut item).await?;
             return Ok(is_current);
         }
         Err(err) => {
@@ -131,7 +90,7 @@ async fn perform_profile_update(
                 warn,
                 Type::Config,
                 "Warning: [订阅更新] 正常更新失败: {}，尝试使用Clash代理更新",
-                mask_err(&err.to_string())
+                err
             );
             last_err = err;
         }
@@ -143,7 +102,7 @@ async fn perform_profile_update(
     match PrfItem::from_url(url, None, None, merged_opt.as_ref()).await {
         Ok(mut item) => {
             logging!(info, Type::Config, "[订阅更新] 使用 Clash代理 更新订阅配置成功");
-            profiles_draft_update_item_safe(uid, &mut item).await?;
+            let is_current = download.commit(uid, &mut item).await?;
             handle::Handle::notice_message("update_with_clash_proxy", profile_name);
             drop(last_err);
             return Ok(is_current);
@@ -153,7 +112,7 @@ async fn perform_profile_update(
                 warn,
                 Type::Config,
                 "Warning: [订阅更新] Clash代理更新失败: {}，尝试使用系统代理更新",
-                mask_err(&err.to_string())
+                err
             );
             last_err = err;
         }
@@ -165,7 +124,7 @@ async fn perform_profile_update(
     match PrfItem::from_url(url, None, None, merged_opt.as_ref()).await {
         Ok(mut item) => {
             logging!(info, Type::Config, "[订阅更新] 使用 系统代理 更新订阅配置成功");
-            profiles_draft_update_item_safe(uid, &mut item).await?;
+            let is_current = download.commit(uid, &mut item).await?;
             handle::Handle::notice_message("update_with_clash_proxy", profile_name);
             drop(last_err);
             return Ok(is_current);
@@ -175,14 +134,14 @@ async fn perform_profile_update(
                 warn,
                 Type::Config,
                 "Warning: [订阅更新] 系统代理更新失败: {}，所有重试均已失败",
-                mask_err(&err.to_string())
+                err
             );
             last_err = err;
         }
     }
 
     if is_mannual_trigger {
-        handle::Handle::notice_message("update_failed_even_with_clash", format!("{profile_name} - {last_err}"));
+        handle::Handle::notice_message("update_failed_even_with_clash", last_err.to_string());
     }
     if fail_on_fetch_error {
         return Err(last_err);

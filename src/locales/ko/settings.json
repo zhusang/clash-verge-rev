@@ -48,6 +48,7 @@
       },
       "actions": {
         "installService": "서비스 설치",
+        "repairService": "서비스 복구",
         "uninstallService": "서비스 제거"
       },
       "fields": {

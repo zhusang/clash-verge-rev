@@ -76,7 +76,11 @@ async fn wait_for_singleton_handoff_with(port: u16, max_wait: Duration, interval
 
 /// 处理"已有实例"：转发深链/唤起窗口，然后让当前进程按单例语义结束启动流程。
 async fn handle_existing_instance(port: u16) -> Result<()> {
-    let client = ClientBuilder::new().timeout(Duration::from_millis(500)).build()?;
+    let client = ClientBuilder::new()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_millis(500))
+        .build()?;
     // 收集真正的启动参数，跳过 `--elevated` 等内部标记，避免把标记当作深链转发。
     #[allow(clippy::needless_collect)]
     let args: Vec<std::string::String> = std::env::args().collect();
@@ -88,9 +92,11 @@ async fn handle_existing_instance(port: u16) -> Result<()> {
             #[cfg(not(target_os = "macos"))]
             if param.starts_with("clash:") {
                 client
-                    .get(format!("http://127.0.0.1:{port}/commands/scheme?param={param}"))
+                    .get(format!("http://127.0.0.1:{port}/commands/scheme"))
+                    .query(&[("param", param)])
                     .send()
-                    .await?;
+                    .await
+                    .map_err(|_| anyhow::anyhow!("无法将订阅请求转交给已有实例"))?;
             }
             #[cfg(target_os = "macos")]
             let _ = param;

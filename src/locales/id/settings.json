@@ -48,6 +48,7 @@
       },
       "actions": {
         "installService": "Instal Layanan",
+        "repairService": "Perbaiki layanan",
         "uninstallService": "Uninstall Service"
       },
       "fields": {

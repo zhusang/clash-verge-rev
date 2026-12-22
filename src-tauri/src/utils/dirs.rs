@@ -85,6 +85,47 @@ pub fn app_profiles_dir() -> Result<PathBuf> {
     Ok(app_home_dir()?.join("profiles"))
 }
 
+/// Profile metadata comes from imports and backups. A profile owns one regular
+/// file directly inside profiles/, never a path, alias, stream or symlink.
+pub fn profile_path(file: &str) -> Result<PathBuf> {
+    profile_path_in(&app_profiles_dir()?, file)
+}
+
+pub(crate) fn profile_path_in(root: &std::path::Path, file: &str) -> Result<PathBuf> {
+    let stem = file.split('.').next().unwrap_or_default().to_ascii_uppercase();
+    anyhow::ensure!(
+        !stem.is_empty()
+            && !file.contains(['/', '\\', ':', '\0', '~'])
+            && !file.ends_with([' ', '.'])
+            && !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            && !((stem.starts_with("COM") || stem.starts_with("LPT"))
+                && stem.len() == 4
+                && stem.as_bytes()[3].is_ascii_digit()),
+        "无效的订阅文件名"
+    );
+    let metadata = root.symlink_metadata()?;
+    anyhow::ensure!(metadata.is_dir(), "订阅目录必须为普通目录");
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        anyhow::ensure!(metadata.file_attributes() & 0x400 == 0, "不支持重解析目录");
+    }
+    let path = root.join(file);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            anyhow::ensure!(meta.is_file(), "订阅路径必须指向普通文件");
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt as _;
+                anyhow::ensure!(meta.file_attributes() & 0x400 == 0, "不支持重解析点");
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    Ok(path)
+}
+
 /// icons dir
 pub fn app_icons_dir() -> Result<PathBuf> {
     Ok(app_home_dir()?.join("icons"))
@@ -233,7 +274,9 @@ pub fn ipc_path() -> Result<PathBuf> {
 
 #[cfg(target_os = "windows")]
 pub fn ipc_path() -> Result<PathBuf> {
-    Ok(PathBuf::from(r"\\.\pipe\verge-mihomo"))
+    Ok(PathBuf::from(clash_verge_service_ipc::mihomo_ipc_path(
+        &crate::core::service::owner::current_owner_identity()?,
+    )))
 }
 #[async_trait]
 pub trait PathBufExec {

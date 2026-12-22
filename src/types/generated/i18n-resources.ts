@@ -1296,6 +1296,7 @@ export interface TranslationResources {
         proxyControl: {
           actions: {
             installService: string
+            repairService: string
             uninstallService: string
           }
           fields: {

@@ -48,6 +48,7 @@
       },
       "actions": {
         "installService": "Установить службу",
+        "repairService": "Восстановить службу",
         "uninstallService": "Удалить службу"
       },
       "fields": {

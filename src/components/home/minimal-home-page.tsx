@@ -30,7 +30,6 @@ import {
 } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useNavigate } from 'react-router'
-import { closeAllConnections } from 'tauri-plugin-mihomo-api'
 
 import { MinimalNodeDialog } from '@/components/home/minimal-node-dialog'
 import { MinimalSubscriptionBar } from '@/components/home/minimal-subscription-bar'
@@ -49,6 +48,7 @@ import {
 } from '@/services/group-delay'
 import { showNotice } from '@/services/notice-service'
 import type { TranslationKey } from '@/types/generated/i18n-keys'
+import { resolveProxyExit } from '@/utils/proxy-exit'
 import { version } from '@root/package.json'
 
 interface Props {
@@ -143,26 +143,27 @@ export const MinimalHome = ({
   const handleChangeMode = useLockFn(async (mode: ClashModeKey) => {
     setModeMenuAnchor(null)
     if (mode === currentModeKey) return
-    // 与传统首页的模式卡片保持一致：用户开启了「切换代理时自动关闭连接」才清理连接
-    if (verge?.auto_close_connection) {
-      closeAllConnections().catch(() => {})
-    }
     try {
       await patchClashMode(mode)
-      refreshClashConfig()
     } catch (error) {
-      console.error('[MinimalHome] 切换代理模式失败:', error)
       showNotice.error(error)
+    } finally {
+      refreshClashConfig()
+      refreshProxy()
     }
   })
 
   // ---- 当前节点 -------------------------------------------------------------
-  const groups = useMemo<IProxyGroupItem[]>(
-    () => (proxies?.groups as IProxyGroupItem[] | undefined) ?? [],
-    [proxies],
-  )
+  const groups = useMemo<IProxyGroupItem[]>(() => {
+    const groups = (proxies?.groups as IProxyGroupItem[] | undefined) ?? []
+    if (currentModeKey === 'global') {
+      return proxies?.global?.name ? [proxies.global, ...groups] : []
+    }
+    return groups
+  }, [proxies, currentModeKey])
 
   const primaryGroup = useMemo(() => {
+    if (currentModeKey === 'global') return groups[0]
     if (groups.length === 0) return undefined
     const keywords = ['auto', 'select', 'proxy', '节点选择', '自动选择']
     return (
@@ -172,7 +173,7 @@ export const MinimalHome = ({
         ),
       ) ?? groups[0]
     )
-  }, [groups])
+  }, [groups, currentModeKey])
 
   const [selectedGroup, setSelectedGroup] = useState<string | undefined>()
 
@@ -182,15 +183,20 @@ export const MinimalHome = ({
     [groups, selectedGroup, primaryGroup],
   )
 
-  const activeGroupName = activeGroup?.name
-
-  const activeProxyName = activeGroup?.now || ''
+  // Browsing another group in the dialog must not change the exit displayed on the card.
+  const exitGroup = currentModeKey === 'global' ? proxies?.global : activeGroup
+  const activeGroupName =
+    currentModeKey === 'direct' ? undefined : exitGroup?.name
+  const exit = resolveProxyExit(
+    currentModeKey === 'direct' ? 'DIRECT' : exitGroup?.now,
+    proxies?.records,
+  )
+  const activeProxyName = exit.name
 
   // 延迟与节点信息取自 records（与 `CurrentProxyCard` 保持一致）
-  const activeProxy = useMemo(
-    () => (activeProxyName ? proxies?.records?.[activeProxyName] : undefined),
-    [proxies, activeProxyName],
-  )
+  const activeProxy = activeProxyName
+    ? proxies?.records?.[activeProxyName]
+    : undefined
 
   // 用 reducer 承载延迟值：延迟来自 delayManager 的外部订阅，
   // 与 `ProxyItem` 保持同一模式，避免在 effect 中同步 setState。
@@ -214,8 +220,8 @@ export const MinimalHome = ({
   // 节点列表用 ref 持有最新值，避免代理数据刷新改变回调身份、反复重开自动检测。
   const groupProxiesRef = useRef<IProxyItem[]>([])
   useEffect(() => {
-    groupProxiesRef.current = activeGroup?.all ?? []
-  }, [activeGroup])
+    groupProxiesRef.current = exitGroup?.all ?? []
+  }, [exitGroup])
 
   // 自动检测与弹窗「测试全部」走同一条链路：测当前组的全部节点。
   // 每个节点的结果写入 delayManager 缓存并通知订阅，首页只展示当前节点那一条。
@@ -745,7 +751,7 @@ export const MinimalHome = ({
                 ? t('home.minimal.node.label')
                 : t('home.minimal.node.none')}
             </Typography>
-            <Typography variant="body2" noWrap title={activeProxyName}>
+            <Typography variant="body2" noWrap title={exit.path.join(' → ')}>
               <Box
                 component="span"
                 sx={{ fontWeight: 600, color: 'text.primary' }}
@@ -822,8 +828,8 @@ export const MinimalHome = ({
       <MinimalNodeDialog
         open={nodeDialogOpen}
         groups={groups}
-        activeGroup={activeGroupName ?? ''}
-        activeProxy={activeProxyName}
+        activeGroup={activeGroup?.name ?? ''}
+        activeProxy={activeGroup?.now ?? ''}
         onGroupChange={(group) => setSelectedGroup(group)}
         onSelected={handleSelected}
         onClose={() => setNodeDialogOpen(false)}

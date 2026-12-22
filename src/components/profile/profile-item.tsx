@@ -16,7 +16,6 @@ import {
   Menu,
   CircularProgress,
 } from '@mui/material'
-import { open } from '@tauri-apps/plugin-shell'
 import { useLockFn } from 'ahooks'
 import dayjs from 'dayjs'
 import { useCallback, useEffect, useReducer, useRef, useState } from 'react'
@@ -27,6 +26,7 @@ import { EditorViewer } from '@/components/profile/editor-viewer'
 import { GroupsEditorViewer } from '@/components/profile/groups-editor-viewer'
 import { RulesEditorViewer } from '@/components/profile/rules-editor-viewer'
 import { useEditorDocument } from '@/hooks/use-editor-document'
+import { openWebUrl } from '@/services/cmds'
 import {
   viewProfile,
   readProfileFile,
@@ -311,7 +311,7 @@ export const ProfileItem = (props: Props) => {
 
   const onOpenHome = () => {
     setAnchorEl(null)
-    open(itemData.home ?? '')
+    if (itemData.home) void openWebUrl(itemData.home)
   }
 
   const onEditInfo = () => {

@@ -90,8 +90,10 @@ fn unpack(bytes: Vec<u8>, extension: &str) -> Result<Vec<u8>> {
         // 不解压归档路径，仅提取根目录中的唯一内核程序。
         let names: Vec<_> = archive
             .file_names()
+            .collect::<zip::result::ZipResult<Vec<_>>>()?
+            .into_iter()
             .filter(|name| !name.contains(['/', '\\']) && name.ends_with(".exe"))
-            .map(str::to_owned)
+            .map(std::borrow::Cow::into_owned)
             .collect();
         ensure!(names.len() == 1, "内核归档内容不符合预期");
         let name = names.first().context("内核归档为空")?;
@@ -291,9 +293,14 @@ where
 impl CoreManager {
     /// 先下载验证，再由应用管理停止、替换和启动；不调用会自行重启的 /upgrade。
     pub async fn upgrade_core(&self) -> Result<()> {
+        let _settings = crate::config::CONFIG_UPDATE_LOCK.lock().await;
         let _guard = self.lifecycle_lock.lock().await;
         ensure!(!Handle::global().is_exiting(), "应用正在退出");
         let core = Config::verge().await.latest_arc().get_valid_clash_core();
+        ensure!(
+            crate::config::IVerge::VALID_CLASH_CORES.contains(&core.as_str()),
+            "不支持的内核"
+        );
         let current_version = Handle::mihomo().await.get_version().await?.version;
         let binary =
             tauri::utils::platform::current_exe()?.with_file_name(format!("{core}{}", std::env::consts::EXE_SUFFIX));
@@ -327,6 +334,8 @@ impl CoreManager {
         let version = prepare_download(core, current_version, staged).await?;
         ensure!(!Handle::global().is_exiting(), "应用正在退出，已取消升级");
         logging!(info, Type::Core, "准备升级 {core}: {current_version} -> {version}");
+        #[cfg(windows)]
+        let service_mode = matches!(*self.get_running_mode(), super::RunningMode::Service);
         self.stop_core_inner().await?;
         // 检测历史版本遗留的孤儿进程，不能再启动第二份内核。
         wait_for_shutdown().await?;
@@ -341,6 +350,10 @@ impl CoreManager {
             staged,
             &backup,
             |original| async move {
+                #[cfg(windows)]
+                if service_mode {
+                    crate::core::service::stage_approved_core(binary).await?;
+                }
                 self.start_core_inner().await?;
                 wait_for_ready(Some(if original { current_version } else { new_version })).await
             },

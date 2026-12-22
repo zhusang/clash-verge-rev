@@ -49,35 +49,146 @@ fn after_change_clash_mode() {
     });
 }
 
-/// Change Clash mode (rule/global/direct/script)
-pub async fn change_clash_mode(mode: String) {
-    let mut mapping = Mapping::new();
-    mapping.insert(Value::from("mode"), Value::from(mode.as_str()));
-    // Convert YAML mapping to JSON Value
-    let json_value = serde_json::json!({
-        "mode": mode
-    });
-    logging!(debug, Type::Core, "change clash mode to {mode}");
-    match handle::Handle::mihomo().await.patch_base_config(&json_value).await {
-        Ok(_) => {
-            // 更新订阅
-            let clash = Config::clash().await;
-            clash.edit_draft(|d| d.patch_config(&mapping));
-            clash.apply();
+use tauri_plugin_mihomo::models::{ClashMode, Proxies, ProxyType};
 
-            // 分离数据获取和异步调用
-            let clash_data = clash.data_arc();
-            if clash_data.save_config().await.is_ok() {
-                handle::Handle::refresh_clash();
-                tray::Tray::global().update_menu_and_icon().await;
-            }
-
-            let is_auto_close_connection = Config::verge().await.data_arc().auto_close_connection.unwrap_or(false);
-            if is_auto_close_connection {
-                after_change_clash_mode();
-            }
+fn global_target<'a>(proxies: &'a Proxies, saved: Option<&str>) -> Option<&'a str> {
+    let global = proxies.proxies.get("GLOBAL")?;
+    let choices = global.all.as_ref()?;
+    let current = global.now.as_deref()?;
+    if let Some(saved) = saved {
+        return choices
+            .iter()
+            .find(|n| n.as_str() == saved && saved != current)
+            .map(|n| n.as_str());
+    }
+    if !matches!(current, "DIRECT" | "REJECT") {
+        return None;
+    }
+    let mut node = None;
+    for name in choices {
+        if matches!(
+            name.as_str(),
+            "GLOBAL" | "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE"
+        ) {
+            continue;
         }
-        Err(err) => logging!(error, Type::Core, "{err}"),
+        let Some(entry) = proxies.proxies.get(name) else {
+            continue;
+        };
+        if entry.hidden == Some(true) {
+            continue;
+        }
+        match entry.proxy_type {
+            ProxyType::Selector | ProxyType::URLTest | ProxyType::Fallback | ProxyType::LoadBalance => {
+                if entry.all.as_ref().is_some_and(|all| !all.is_empty()) {
+                    return Some(name.as_str());
+                }
+            }
+            ProxyType::Direct
+            | ProxyType::Reject
+            | ProxyType::RejectDrop
+            | ProxyType::Compatible
+            | ProxyType::Pass
+            | ProxyType::PassRule
+            | ProxyType::Dns
+            | ProxyType::Unknown => {}
+            _ if entry.all.is_none() && entry.alive => {
+                node.get_or_insert(name.as_str());
+            }
+            _ => {}
+        }
+    }
+    node
+}
+
+// Called with CONFIG_UPDATE_LOCK held, including after a profile change. A saved
+// DIRECT/REJECT is intentional. Never infer user intent from a new core's defaults.
+async fn select_global_exit() -> anyhow::Result<()> {
+    let profiles = Config::profiles().await.latest_arc();
+    let saved = profiles
+        .current
+        .as_ref()
+        .and_then(|uid| profiles.get_item(uid).ok())
+        .and_then(|item| item.selected.as_ref())
+        .and_then(|entries| entries.iter().find(|v| v.name.as_deref() == Some("GLOBAL")))
+        .and_then(|v| v.now.as_deref());
+    let mihomo = handle::Handle::mihomo().await;
+    let proxies = mihomo.get_proxies().await?;
+    if let Some(target) = global_target(&proxies, saved) {
+        mihomo.select_node_for_group("GLOBAL", target).await?;
+    }
+    Ok(())
+}
+
+pub(crate) fn refresh_global_exit() {
+    AsyncHandler::spawn(|| async {
+        for _ in 0..12 {
+            {
+                let _settings = crate::config::CONFIG_UPDATE_LOCK.lock().await;
+                if handle::Handle::global().is_exiting() {
+                    return;
+                }
+                let clash = Config::clash().await.data_arc();
+                if !clash
+                    .0
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .is_some_and(|m| m.eq_ignore_ascii_case("global"))
+                {
+                    return;
+                }
+                if select_global_exit().await.is_ok() {
+                    handle::Handle::refresh_clash();
+                    return;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        handle::Handle::notice_message("set_config::error", "无法确认全局代理出口，请检查 GLOBAL 选择");
+    });
+}
+
+pub async fn change_clash_mode(mode: String) -> anyhow::Result<()> {
+    let result = set_clash_mode(&mode).await;
+    // Always re-read actual core state after a rejected request or persistence error.
+    handle::Handle::refresh_clash();
+    tray::Tray::global().update_menu_and_icon().await;
+    result
+}
+
+async fn set_clash_mode(mode: &str) -> anyhow::Result<()> {
+    let _settings = crate::config::CONFIG_UPDATE_LOCK.lock().await;
+    let mode = mode.to_ascii_lowercase();
+    anyhow::ensure!(
+        matches!(mode.as_str(), "rule" | "direct" | "global"),
+        "不支持的代理模式"
+    );
+    if mode == "global" {
+        select_global_exit().await?;
+    }
+    let mihomo = handle::Handle::mihomo().await;
+    mihomo.patch_base_config(&serde_json::json!({"mode":mode})).await?;
+    let actual = match mihomo.get_base_config().await?.mode {
+        ClashMode::Global => "global",
+        ClashMode::Rule => "rule",
+        ClashMode::Direct => "direct",
+    };
+    anyhow::ensure!(actual == mode, "内核未切换到请求的代理模式");
+    let mut mapping = Mapping::new();
+    mapping.insert(Value::from("mode"), Value::from(actual));
+    let clash = Config::clash().await;
+    clash.edit_draft(|d| d.patch_config(&mapping));
+    clash.apply();
+    clash.data_arc().save_config().await?;
+    if Config::verge().await.data_arc().auto_close_connection.unwrap_or(false) {
+        after_change_clash_mode();
+    }
+    Ok(())
+}
+
+pub async fn change_clash_mode_from_menu(mode: String) {
+    if let Err(err) = change_clash_mode(mode).await {
+        handle::Handle::notice_message("set_config::error", err.to_string());
     }
 }
 
@@ -159,4 +270,78 @@ pub async fn test_delay(url: String) -> anyhow::Result<u32> {
     })
     .await
     .unwrap_or(Ok(10000u32))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tauri_plugin_mihomo::models::Proxy;
+
+    fn proxy(name: &str, kind: ProxyType) -> Proxy {
+        Proxy {
+            all: None,
+            expected_status: None,
+            fixed: None,
+            hidden: None,
+            icon: None,
+            now: None,
+            test_url: None,
+            id: None,
+            alive: true,
+            history: vec![],
+            extra: Default::default(),
+            name: name.into(),
+            udp: false,
+            uot: false,
+            proxy_type: kind,
+            xudp: false,
+            tfo: false,
+            mptcp: false,
+            smux: false,
+            interface: Default::default(),
+            dialer_proxy: Default::default(),
+            routing_mark: 0,
+        }
+    }
+
+    fn proxies(current: &str) -> Proxies {
+        let mut global = proxy("GLOBAL", ProxyType::Selector);
+        global.all = Some(
+            ["DIRECT", "REJECT", "HK", "Hidden", "Proxy"]
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+        );
+        global.now = Some(current.into());
+        let mut group = proxy("Proxy", ProxyType::Selector);
+        group.all = Some(vec!["HK".into()]);
+        let mut hidden = proxy("Hidden", ProxyType::URLTest);
+        hidden.hidden = Some(true);
+        hidden.all = group.all.clone();
+        Proxies {
+            proxies: [global, group, hidden, proxy("HK", ProxyType::Vmess)]
+                .into_iter()
+                .map(|p| (p.name.clone(), p))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn global_defaults_prefer_visible_groups_then_live_nodes() {
+        let mut data = proxies("DIRECT");
+        assert_eq!(global_target(&data, None), Some("Proxy"));
+        data.proxies.remove("Proxy");
+        assert_eq!(global_target(&data, None), Some("HK"));
+        data.proxies.remove("HK");
+        assert_eq!(global_target(&data, None), None);
+    }
+
+    #[test]
+    fn explicit_direct_and_reject_are_never_overridden() {
+        assert_eq!(global_target(&proxies("DIRECT"), Some("DIRECT")), None);
+        assert_eq!(global_target(&proxies("REJECT"), Some("REJECT")), None);
+        assert_eq!(global_target(&proxies("HK"), None), None);
+        assert_eq!(global_target(&proxies("HK"), Some("DIRECT")), Some("DIRECT"));
+        assert_eq!(global_target(&proxies("DIRECT"), Some("missing")), None);
+    }
 }

@@ -48,6 +48,7 @@
       },
       "actions": {
         "installService": "نصب سرویس",
+        "repairService": "تعمیر سرویس",
         "uninstallService": "حذف سرویس"
       },
       "fields": {

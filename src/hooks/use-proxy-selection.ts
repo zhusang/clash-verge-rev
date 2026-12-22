@@ -67,7 +67,7 @@ export const useProxySelection = (options: ProxySelectionOptions = {}) => {
 
   const persistSelection = useCallback(
     (groupName: string, proxyName: string, skipConfigSave: boolean) => {
-      if (!current || skipConfigSave) return
+      if (!current || (skipConfigSave && groupName !== 'GLOBAL')) return
 
       const selected = current.selected ? [...current.selected] : []
       const index = selected.findIndex((item) => item.name === groupName)

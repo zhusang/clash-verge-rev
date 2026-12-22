@@ -232,6 +232,7 @@ impl WebDavClient {
 }
 
 pub async fn create_backup() -> Result<(String, PathBuf), Error> {
+    let _profiles = crate::config::PROFILE_WRITE_LOCK.lock().await;
     let now = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
     let zip_file_name: String = format!("{OS}-backup-{now}.zip").into();
     let zip_path = temp_dir().join(zip_file_name.as_str());
@@ -245,7 +246,7 @@ pub async fn create_backup() -> Result<(String, PathBuf), Error> {
     if let Ok(mut entries) = fs::read_dir(dirs::app_profiles_dir()?).await {
         while let Some(entry) = entries.next_entry().await? {
             let path = entry.path();
-            if path.is_file() {
+            if entry.file_type().await?.is_file() {
                 let file_name_os = entry.file_name();
                 let file_name = file_name_os
                     .to_str()

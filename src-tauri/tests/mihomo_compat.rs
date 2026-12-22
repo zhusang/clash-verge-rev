@@ -76,7 +76,11 @@ async fn installed_core_responses_are_compatible() -> anyhow::Result<()> {
         external_host: None,
         external_port: None,
         secret: None,
-        socket_path: Some(r"\\.\pipe\verge-mihomo".into()),
+        socket_path: Some(
+            std::env::var("DINOVPN_TEST_PIPE")
+                .unwrap_or_else(|_| app_lib::config::IClashTemp::guard_external_controller_ipc())
+                .into(),
+        ),
         connection_manager: Default::default(),
     };
     let version = client.get_version().await?;

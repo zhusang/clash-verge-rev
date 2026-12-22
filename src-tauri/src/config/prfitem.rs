@@ -297,7 +297,12 @@ impl PrfItem {
             Ok(r) => r,
             Err(e) => {
                 tokio::time::sleep(Duration::from_millis(100)).await;
-                bail!("failed to fetch remote profile: {}", e);
+                let category = match e.downcast_ref::<reqwest::Error>() {
+                    Some(err) if err.is_timeout() => "订阅请求超时",
+                    Some(err) if err.is_connect() => "无法连接订阅服务器",
+                    _ => "订阅下载失败，请检查网络和订阅地址",
+                };
+                bail!(category);
             }
         };
 
@@ -359,33 +364,33 @@ impl PrfItem {
             Some(val) => Some(val),
             None => match header.get("profile-update-interval") {
                 Some(value) => match value.to_str().unwrap_or("").parse::<u64>() {
-                    Ok(val) => Some(val * 60), // hour -> min
+                    Ok(val) => val.checked_mul(60), // hour -> min
                     Err(_) => None,
                 },
                 None => None,
             },
         };
 
-        let home = match header.get("profile-web-page-url") {
-            Some(value) => {
-                let str_value = value.to_str().unwrap_or("");
-                Some(str_value.into())
-            }
-            None => None,
-        };
+        let home = header
+            .get("profile-web-page-url")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| help::safe_web_url(value).ok())
+            .map(|url| url.as_str().into());
 
         let uid = help::get_uid("R").into();
         let file = format!("{uid}.yaml").into();
         let name = name
             .map(|s| s.to_owned())
             .unwrap_or_else(|| filename.map(|s| s.into()).unwrap_or_else(|| "Remote File".into()));
-        let data = resp.text_with_charset()?;
+        let data = resp
+            .text_with_charset()
+            .map_err(|_| anyhow::anyhow!("订阅响应编码错误"))?;
 
         // process the charset "UTF-8 with BOM"
         let data = data.trim_start_matches('\u{feff}');
 
         // check the data whether the valid yaml format
-        let yaml = serde_yaml_ng::from_str::<Mapping>(data).context("the remote profile data is invalid yaml")?;
+        let yaml = serde_yaml_ng::from_str::<Mapping>(data).map_err(|_| anyhow::anyhow!("订阅内容不是有效的 YAML"))?;
 
         if !yaml.contains_key("proxies") && !yaml.contains_key("proxy-providers") {
             bail!("profile does not contain `proxies` or `proxy-providers`");
@@ -532,7 +537,7 @@ impl PrfItem {
             .file
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("could not find the file"))?;
-        let path = dirs::app_profiles_dir()?.join(file.as_str());
+        let path = dirs::profile_path(&file)?;
         let content = fs::read_to_string(path).await.context("failed to read the file")?;
         Ok(content.into())
     }
@@ -543,7 +548,7 @@ impl PrfItem {
             .file
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("could not find the file"))?;
-        let path = dirs::app_profiles_dir()?.join(file.as_str());
+        let path = dirs::profile_path(&file)?;
         fs::write(path, data.as_bytes())
             .await
             .context("failed to save the file")
@@ -587,16 +592,12 @@ const fn default_allow_auto_update() -> Option<bool> {
 ///
 /// Incorrect Example: https://example.com/path&param1=value1
 fn fix_dirty_url(input: &str) -> Result<Url> {
-    let mut url = match Url::parse(input) {
-        Ok(u) => u,
-        Err(e) => {
-            return Err(anyhow::anyhow!(
-                "failed to parse deep link url: {:?}, input: {:?}",
-                e,
-                input
-            ));
-        }
-    };
+    // Subscription downloads may use HTTP Basic authentication. Never echo their URL.
+    let mut url = Url::parse(input).map_err(|_| anyhow::anyhow!("订阅地址格式无效"))?;
+    anyhow::ensure!(
+        matches!(url.scheme(), "http" | "https") && url.has_host(),
+        "订阅地址格式无效"
+    );
 
     if url.query().is_none() && url.path().contains('&') {
         let path = url.path().to_string();
@@ -610,4 +611,37 @@ fn fix_dirty_url(input: &str) -> Result<Url> {
     }
 
     Ok(url)
+}
+
+#[cfg(test)]
+mod privacy_tests {
+    use super::*;
+
+    #[test]
+    fn invalid_inputs_never_echo_subscription_secrets() {
+        for raw in ["not a URL SECRET_451", "file:///SECRET_451", "https://user:SECRET_451@"] {
+            let error = fix_dirty_url(raw).expect_err("must reject invalid URL");
+            assert!(!format!("{error:#?}").contains("SECRET_451"));
+        }
+        assert!(fix_dirty_url("https://user:pass@example.org/sub&token=x").is_ok());
+    }
+
+    #[test]
+    fn restrict_homepage_on_import_and_on_open() {
+        for raw in [
+            "javascript:alert(1)",
+            "file:///x",
+            "clash://install-config",
+            "https://",
+            "https:///bad",
+            "http://user:SECRET_451@example.org",
+            r"https:\\bad",
+            "https://safe.org\nfile:///tmp/a",
+        ] {
+            let error = help::safe_web_url(raw).expect_err("must reject unsafe link");
+            assert!(!format!("{error:#?}").contains("SECRET_451"));
+        }
+        assert!(help::safe_web_url("https://example.org/account").is_ok());
+        assert!(help::safe_web_url("http://127.0.0.1:9090/ui").is_ok());
+    }
 }

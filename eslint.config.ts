@@ -3,7 +3,6 @@ import eslintReact from '@eslint-react/eslint-plugin'
 import { defineConfig } from 'eslint/config'
 import { createTypeScriptImportResolver } from 'eslint-import-resolver-typescript'
 import pluginImportX from 'eslint-plugin-import-x'
-import pluginReactCompiler from 'eslint-plugin-react-compiler'
 import pluginReactHooks from 'eslint-plugin-react-hooks'
 import pluginReactRefresh from 'eslint-plugin-react-refresh'
 import pluginUnusedImports from 'eslint-plugin-unused-imports'
@@ -18,7 +17,6 @@ export default defineConfig([
       js: eslintJS,
       // @ts-expect-error -- https://github.com/typescript-eslint/typescript-eslint/issues/11543
       'react-hooks': pluginReactHooks,
-      'react-compiler': pluginReactCompiler,
       'import-x': pluginImportX,
       'react-refresh': pluginReactRefresh,
       'unused-imports': pluginUnusedImports,
@@ -38,7 +36,6 @@ export default defineConfig([
             'eslint.config.ts',
             `vite.config.mts`,
             'src/polyfills/*.js',
-            'scripts/*.mjs',
           ],
         },
       },
@@ -57,9 +54,16 @@ export default defineConfig([
 
     rules: {
       // React
+      // Compiler checks moved from the standalone RC plugin into react-hooks.
+      'react-hooks/config': 'error',
+      'react-hooks/error-boundaries': 'error',
+      'react-hooks/gating': 'error',
+      'react-hooks/globals': 'error',
+      'react-hooks/set-state-in-render': 'error',
+      'react-hooks/unsupported-syntax': 'error',
+      'react-hooks/use-memo': 'error',
       'react-hooks/rules-of-hooks': 'error',
       'react-hooks/exhaustive-deps': 'error',
-      'react-compiler/react-compiler': 'error',
       'react-refresh/only-export-components': [
         'warn',
         { allowConstantExport: true },
@@ -136,7 +140,7 @@ export default defineConfig([
     },
   },
   {
-    files: ['scripts/*.mjs'],
+    files: ['scripts/*.mjs', 'scripts/tests/*.mjs'],
 
     languageOptions: {
       globals: {
